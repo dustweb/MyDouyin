@@ -61,6 +61,7 @@ android {
                 storePassword = keystore.getProperty("storePassword")
                 keyAlias = keystore.getProperty("keyAlias")
                 keyPassword = keystore.getProperty("keyPassword")
+                keystore.getProperty("storeType")?.let { storeType = it }
             }
         }
     }

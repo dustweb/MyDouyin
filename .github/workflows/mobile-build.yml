@@ -59,26 +59,38 @@ jobs:
       - name: Run Android unit tests
         working-directory: tv/android
         run: ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:testDebugUnitTest
-      - name: Configure private release key if available
+      - name: Configure fixed mobile release signing key
         shell: bash
         env:
-          MOBILE_KEYSTORE_BASE64: ${{ secrets.MOBILE_KEYSTORE_BASE64 }}
-          MOBILE_KEYSTORE_PASSWORD: ${{ secrets.MOBILE_KEYSTORE_PASSWORD }}
-          MOBILE_KEY_ALIAS: ${{ secrets.MOBILE_KEY_ALIAS }}
-          MOBILE_KEY_PASSWORD: ${{ secrets.MOBILE_KEY_PASSWORD }}
+          MOBILE_SIGNING_BUNDLE: ${{ secrets.MOBILE_SIGNING_BUNDLE }}
         run: |
           set -euo pipefail
-          if [[ -n "$MOBILE_KEYSTORE_BASE64" && -n "$MOBILE_KEYSTORE_PASSWORD" && -n "$MOBILE_KEY_ALIAS" && -n "$MOBILE_KEY_PASSWORD" ]]; then
-            umask 077
-            printf '%s' "$MOBILE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/mobile-release.jks"
-            printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$RUNNER_TEMP/mobile-release.jks" "$MOBILE_KEYSTORE_PASSWORD" "$MOBILE_KEY_ALIAS" "$MOBILE_KEY_PASSWORD" > tv/android/keystore.properties
-            echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
-          elif [[ -z "$MOBILE_KEYSTORE_BASE64" && -z "$MOBILE_KEYSTORE_PASSWORD" && -z "$MOBILE_KEY_ALIAS" && -z "$MOBILE_KEY_PASSWORD" ]]; then
-            echo "::notice::No release key configured; producing a debug artifact only, not publishing."
+          umask 077
+          if [[ -z "$MOBILE_SIGNING_BUNDLE" ]]; then
+            echo "::notice::Signing bundle is not configured; building a debug artifact only."
             echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
           else
-            echo "::error::Signing secret configuration is incomplete. Refusing to publish or silently change the signing key."
-            exit 1
+            python3 - <<'PY'
+          import base64, json, os, pathlib, re, sys
+          try:
+              bundle = json.loads(os.environ["MOBILE_SIGNING_BUNDLE"])
+              password = bundle["password"]
+              alias = bundle["alias"]
+              if not re.fullmatch(r"[0-9a-f]{48}", password) or alias != "mydouyin-mobile":
+                  raise ValueError("invalid signing bundle fields")
+              key = base64.b64decode(bundle["keystore_base64"], validate=True)
+              if not 1000 <= len(key) <= 20000:
+                  raise ValueError("invalid keystore size")
+              path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mobile-release.p12"
+              path.write_bytes(key)
+              path.chmod(0o600)
+              props = pathlib.Path("tv/android/keystore.properties")
+              props.write_text(f"storeFile={path}\nstorePassword={password}\nkeyAlias={alias}\nkeyPassword={password}\nstoreType=PKCS12\n")
+              props.chmod(0o600)
+          except Exception:
+              sys.exit("Invalid MOBILE_SIGNING_BUNDLE; refusing to publish.")
+          PY
+            echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
           fi
       - name: Build mobile APK
         working-directory: tv/android
@@ -98,6 +110,10 @@ jobs:
           grep -F "lib/arm64-v8a/libmydouyin_core.so" "$RUNNER_TEMP/apk-list.txt"
           signer="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
           "$signer" verify --verbose "$apk"
+          if [[ "$BUILD_VARIANT" == release ]]; then
+            "$signer" verify --print-certs "$apk" > "$RUNNER_TEMP/mobile-cert.txt"
+            grep -Fxi "Signer #1 certificate SHA-256 digest: 3a4d525c8c0f80049b77c8021722f78edf80a84b23e0e0994de1d63b67a9a2da" "$RUNNER_TEMP/mobile-cert.txt" || { echo "::error::Signing certificate differs from the pinned mobile identity; refusing to publish."; exit 1; }
+          fi
           mkdir -p dist
           version="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
           name="mydouyin-mobile-${version}.${GITHUB_RUN_NUMBER}-arm64-v8a"
@@ -127,4 +143,4 @@ jobs:
       - name: Remove temporary signing material
         if: always()
         shell: bash
-        run: rm -f "$RUNNER_TEMP/mobile-release.jks" tv/android/keystore.properties
+        run: rm -f "$RUNNER_TEMP/mobile-release.jks" "$RUNNER_TEMP/mobile-release.p12" tv/android/keystore.properties
