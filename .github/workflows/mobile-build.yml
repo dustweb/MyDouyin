@@ -71,7 +71,7 @@ jobs:
             echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
           else
             python3 - <<'PY'
-          import base64, json, os, pathlib, re, sys
+          import base64, hashlib, json, os, pathlib, re, subprocess, sys
           try:
               bundle = json.loads(os.environ["MOBILE_SIGNING_BUNDLE"])
               password = bundle["password"]
@@ -84,6 +84,17 @@ jobs:
               path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mobile-release.p12"
               path.write_bytes(key)
               path.chmod(0o600)
+              # Check the public certificate directly from the supplied keystore before building.
+              cert = subprocess.run(
+                  ["keytool", "-exportcert", "-alias", alias, "-keystore", str(path),
+                   "-storetype", "PKCS12", "-storepass:env", "MOBILE_STOREPASS"],
+                  env={**os.environ, "MOBILE_STOREPASS": password},
+                  capture_output=True, check=True,
+              ).stdout
+              fingerprint = hashlib.sha256(cert).hexdigest()
+              print("Keystore certificate SHA-256:", fingerprint)
+              if fingerprint != "3a4d525c8c0f80049b77c8021722f78edf80a84b23e0e0994de1d63b67a9a2da":
+                  sys.exit("Signing bundle certificate does not match the pinned identity. Refusing to build a release.")
               props = pathlib.Path("tv/android/keystore.properties")
               props.write_text(f"storeFile={path}\nstorePassword={password}\nkeyAlias={alias}\nkeyPassword={password}\nstoreType=PKCS12\n")
               props.chmod(0o600)
@@ -112,7 +123,29 @@ jobs:
           "$signer" verify --verbose "$apk"
           if [[ "$BUILD_VARIANT" == release ]]; then
             "$signer" verify --print-certs "$apk" > "$RUNNER_TEMP/mobile-cert.txt"
-            grep -Fxi "Signer #1 certificate SHA-256 digest: 3a4d525c8c0f80049b77c8021722f78edf80a84b23e0e0994de1d63b67a9a2da" "$RUNNER_TEMP/mobile-cert.txt" || { echo "::error::Signing certificate differs from the pinned mobile identity; refusing to publish."; exit 1; }
+            python3 - <<'PY'
+          import os, pathlib, re, sys
+          expected = "3a4d525c8c0f80049b77c8021722f78edf80a84b23e0e0994de1d63b67a9a2da"
+          report = (pathlib.Path(os.environ["RUNNER_TEMP"]) / "mobile-cert.txt").read_text()
+          # Different build-tools versions may vary in whitespace, letter case and colon formatting.
+          # Validate only APK signer certificate SHA-256 digests, never the source stamp or public key.
+          digests = []
+          for line in report.splitlines():
+              match = re.search(r"^\s*Signer\s*#?\s*\d+\s+certificate\s+SHA[- ]?256\s+digest\s*:\s*([0-9a-fA-F:\t ]+)\s*$", line, re.I)
+              if match:
+                  digest = re.sub(r"[:\s]", "", match.group(1)).lower()
+                  if re.fullmatch(r"[0-9a-f]{64}", digest):
+                      digests.append(digest)
+          print("Expected certificate SHA-256:", expected)
+          print("APK signer certificate SHA-256:", ", ".join(digests) or "(not parsed)")
+          if not digests:
+              # All information from apksigner --print-certs is public certificate metadata.
+              print(report)
+              sys.exit("Unable to parse APK signer certificate; refusing to publish.")
+          if set(digests) != {expected}:
+              sys.exit("APK signing certificate differs from the pinned identity; refusing to publish.")
+          print("Pinned mobile signing identity verified.")
+          PY
           fi
           mkdir -p dist
           version="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
