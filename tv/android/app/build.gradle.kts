@@ -16,6 +16,8 @@ val keystore = Properties().apply {
 // (#144): its own application id, build directory and Go core, and the last
 // AndroidX/Media3/Coil releases that still support API 22. The default build is unchanged.
 val api22 = providers.gradleProperty("api22").map(String::toBoolean).getOrElse(false)
+val mobileRevision = providers.gradleProperty("mobileRevision").map(String::toInt).getOrElse(1)
+require(mobileRevision in 1..9999) { "mobileRevision must be between 1 and 9999" }
 if (api22) {
     layout.buildDirectory.set(layout.projectDirectory.dir("build/api22"))
 }
@@ -38,8 +40,8 @@ android {
             .find(rootProject.file("../../mygo.json").readText())
             ?: error("no version in mygo.json")
         val (major, minor, patch) = desktop.destructured
-        versionCode = (major.toInt() * 10000 + minor.toInt() * 100 + patch.toInt()) * 100 + 1
-        versionName = "$major.$minor.$patch-mobile.1" + if (api22) "-api22" else ""
+        versionCode = (major.toInt() * 10000 + minor.toInt() * 100 + patch.toInt()) * 10000 + mobileRevision
+        versionName = "$major.$minor.$patch-mobile.$mobileRevision" + if (api22) "-api22" else ""
     }
 
     splits {

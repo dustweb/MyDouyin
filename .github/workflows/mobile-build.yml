@@ -12,6 +12,7 @@ on:
       - 'mygo.json'
       - 'scripts/build-android-tv-core.sh'
       - '.github/workflows/mobile-build.yml'
+      - '.github/mobile-build-trigger'
   workflow_dispatch:
 
 permissions:
@@ -27,6 +28,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -34,12 +37,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: android-actions/setup-android@v3
       - name: Install Android SDK and NDK
         shell: bash
         run: |
           set -euo pipefail
-          sdkmanager --install "platforms;android-37.2" "ndk;28.2.13676358"
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdk"
+          set +o pipefail
+          yes | "$sdk" --licenses > /dev/null
+          set -o pipefail
+          "$sdk" --install "platforms;android-37.2" "ndk;28.2.13676358"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
       - name: Build ARM64 Go core and validate JNI
         shell: bash
@@ -48,7 +58,7 @@ jobs:
           scripts/build-android-tv-core.sh --abi arm64-v8a
       - name: Run Android unit tests
         working-directory: tv/android
-        run: ./gradlew --console=plain :app:testDebugUnitTest
+        run: ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:testDebugUnitTest
       - name: Configure private release key if available
         shell: bash
         env:
@@ -63,17 +73,20 @@ jobs:
             printf '%s' "$MOBILE_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/mobile-release.jks"
             printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$RUNNER_TEMP/mobile-release.jks" "$MOBILE_KEYSTORE_PASSWORD" "$MOBILE_KEY_ALIAS" "$MOBILE_KEY_PASSWORD" > tv/android/keystore.properties
             echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
-          else
-            echo "::notice::Release key not configured; generating a debug test APK only. Debug signing may change between runners."
+          elif [[ -z "$MOBILE_KEYSTORE_BASE64" && -z "$MOBILE_KEYSTORE_PASSWORD" && -z "$MOBILE_KEY_ALIAS" && -z "$MOBILE_KEY_PASSWORD" ]]; then
+            echo "::notice::No release key configured; producing a debug artifact only, not publishing."
             echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
+          else
+            echo "::error::Signing secret configuration is incomplete. Refusing to publish or silently change the signing key."
+            exit 1
           fi
       - name: Build mobile APK
         working-directory: tv/android
         run: |
           if [[ "$BUILD_VARIANT" == release ]]; then
-            ./gradlew --console=plain :app:assembleRelease
+            ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:assembleRelease
           else
-            ./gradlew --console=plain :app:assembleDebug
+            ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:assembleDebug
           fi
       - name: Verify APK native library and signing
         shell: bash
@@ -87,11 +100,11 @@ jobs:
           "$signer" verify --verbose "$apk"
           mkdir -p dist
           version="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
-          name="mydouyin-mobile-${version}.1-arm64-v8a"
+          name="mydouyin-mobile-${version}.${GITHUB_RUN_NUMBER}-arm64-v8a"
           if [[ "$BUILD_VARIANT" == debug ]]; then name="$name-debug"; fi
           cp "$apk" "dist/$name.apk"
           (cd dist && sha256sum *.apk > SHA256SUMS)
-          echo "MOBILE_VERSION=${version}.1" >> "$GITHUB_ENV"
+          echo "MOBILE_VERSION=${version}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: MyDouyin-Mobile-arm64-${{ github.run_number }}
@@ -107,7 +120,11 @@ jobs:
           set -euo pipefail
           tag="mobile-v$MOBILE_VERSION"
           if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release $tag already exists; increment mobile revision before publishing a different build."
-            exit 1
+            echo "Release $tag already exists; preserving the published APK on rerun."
+            exit 0
           fi
           gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "MyDouyin Mobile $MOBILE_VERSION" --notes "ARM64 Android mobile build. Independent application ID; retains upstream core." --latest
+      - name: Remove temporary signing material
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/mobile-release.jks" tv/android/keystore.properties
