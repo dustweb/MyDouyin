@@ -131,7 +131,7 @@ jobs:
           # Validate only APK signer certificate SHA-256 digests, never the source stamp or public key.
           digests = []
           for line in report.splitlines():
-              match = re.search(r"^\s*Signer\s*#?\s*\d+\s+certificate\s+SHA[- ]?256\s+digest\s*:\s*([0-9a-fA-F:\t ]+)\s*$", line, re.I)
+              match = re.fullmatch(r"\s*(?:V\d+(?:\.\d+)?\s+)?Signer(?:\s*#?\s*\d+)?\s*:?\s+certificate\s+SHA[- ]?256\s+digest\s*:\s*([0-9a-fA-F:\t ]+)\s*", line, re.I)
               if match:
                   digest = re.sub(r"[:\s]", "", match.group(1)).lower()
                   if re.fullmatch(r"[0-9a-f]{64}", digest):
