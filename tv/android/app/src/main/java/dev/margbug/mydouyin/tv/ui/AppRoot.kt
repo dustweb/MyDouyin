@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -151,10 +152,16 @@ private fun ReadyRoot(vm: AppViewModel) {
 @Composable
 private fun BrowseLayout(vm: AppViewModel, railFocus: FocusRequester, contentFocus: FocusRequester, blocked: Boolean) {
     if (!LocalIsTv.current) {
-        Row(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Rail(vm, railFocus)
-            Box(Modifier.weight(1f).fillMaxSize().padding(start = 8.dp, end = 12.dp, top = 8.dp)) {
-                ContentPane(vm)
+        BoxWithConstraints(Modifier.fillMaxSize().safeDrawingPadding()) {
+            if (maxWidth < 600.dp) {
+                MobileBrowseLayout(vm) { ContentPane(vm) }
+            } else {
+                Row(Modifier.fillMaxSize()) {
+                    Rail(vm, railFocus)
+                    Box(Modifier.weight(1f).fillMaxSize().padding(start = 8.dp, end = 12.dp, top = 8.dp)) {
+                        ContentPane(vm)
+                    }
+                }
             }
         }
         return

@@ -201,6 +201,8 @@ private fun GridFeed(vm: AppViewModel, key: String, tab: ChannelTab, page: FeedP
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val columns = if (isTv) {
                 if (aspect == Aspect.LANDSCAPE) 4 else 6
+            } else if (maxWidth < 600.dp) {
+                if (aspect == Aspect.LANDSCAPE || maxWidth < 360.dp) 2 else 3
             } else tabletColumns(maxWidth - 12.dp, cardWidth(aspect), 16.dp)
             val grid = rememberLazyGridState()
             if (!isTv && page.hasMore) {

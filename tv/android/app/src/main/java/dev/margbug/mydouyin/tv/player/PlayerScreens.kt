@@ -652,8 +652,25 @@ private fun TouchShortFeed(vm: AppViewModel, state: RemoteState.ShortFeed) {
             ))
         }
         if (drawer) {
-            Box(Modifier.align(Alignment.CenterEnd).safeDrawingPadding().padding(start = 12.dp, end = 12.dp, top = 64.dp, bottom = 12.dp).widthIn(max = 360.dp)) {
-                SideDrawer(vm, session)
+            if (portrait) {
+                Box(Modifier.matchParentSize().background(Color(0x66000000)).pointerInput(Unit) {
+                    detectTapGestures { vm.intent(UiIntent.PickedFromList) }
+                })
+                Column(
+                    Modifier.align(Alignment.BottomCenter).safeDrawingPadding()
+                        .fillMaxWidth().fillMaxHeight(0.62f)
+                        .background(TvColors.surface, RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                ) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                        PillButton("关闭", { vm.intent(UiIntent.PickedFromList) })
+                    }
+                    Box(Modifier.weight(1f).fillMaxWidth()) { SideDrawer(vm, session) }
+                }
+            } else {
+                Box(Modifier.align(Alignment.CenterEnd).safeDrawingPadding().padding(start = 12.dp, end = 12.dp, top = 64.dp, bottom = 12.dp).widthIn(max = 360.dp)) {
+                    SideDrawer(vm, session)
+                }
             }
         } else if (options) {
             Box(Modifier.matchParentSize().pointerInput(Unit) { detectTapGestures { vm.intent(UiIntent.PickedFromList) } })

@@ -28,7 +28,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.margbug.mydouyin.tv"
+        applicationId = "dev.dustweb.mydouyin.mobile"
         minSdk = if (api22) 22 else 23
         if (api22) applicationIdSuffix = ".legacy"
         targetSdk = 35
@@ -38,17 +38,17 @@ android {
             .find(rootProject.file("../../mygo.json").readText())
             ?: error("no version in mygo.json")
         val (major, minor, patch) = desktop.destructured
-        versionCode = major.toInt() * 10000 + minor.toInt() * 100 + patch.toInt()
-        versionName = "$major.$minor.$patch-tv" + if (api22) "-api22" else ""
+        versionCode = (major.toInt() * 10000 + minor.toInt() * 100 + patch.toInt()) * 100 + 1
+        versionName = "$major.$minor.$patch-mobile.1" + if (api22) "-api22" else ""
     }
 
     splits {
         abi {
             isEnable = true
             reset()
-            include("arm64-v8a", "armeabi-v7a")
-            // The universal APK is what a local debug build installs on any box.
-            isUniversalApk = true
+            include("arm64-v8a")
+            // Mobile fork targets modern ARM64 Android phones.
+            isUniversalApk = false
         }
     }
 
