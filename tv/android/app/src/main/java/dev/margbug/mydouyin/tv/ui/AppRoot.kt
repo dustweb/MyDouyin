@@ -40,6 +40,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
@@ -76,6 +77,7 @@ fun AppRoot(vm: AppViewModel) {
                         vm::startCore,
                     )
                     is CoreUi.Failed -> CoreProblem("内核启动失败", core.message, vm::startCore)
+                    is CoreUi.Crashed -> CoreProblem("内核上次启动时崩溃了", core.report, vm::startCore, log = true)
                     CoreUi.Ready -> ReadyRoot(vm)
                 }
                 ToastHost(vm.toast, Modifier.align(Alignment.BottomCenter).then(if (isTv) Modifier else Modifier.safeDrawingPadding()))
@@ -85,7 +87,7 @@ fun AppRoot(vm: AppViewModel) {
 }
 
 @Composable
-private fun CoreProblem(title: String, detail: String, retry: () -> Unit) {
+private fun CoreProblem(title: String, detail: String, retry: () -> Unit, log: Boolean = false) {
     val focus = remember { FocusRequester() }
     Column(
         Modifier.fillMaxSize().padding(horizontal = if (LocalIsTv.current) 120.dp else 24.dp),
@@ -93,10 +95,23 @@ private fun CoreProblem(title: String, detail: String, retry: () -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(title, style = MaterialTheme.typography.headlineMedium, color = TvColors.text)
-        Text(detail, style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim, textAlign = TextAlign.Center, modifier = Modifier.padding(vertical = 20.dp))
+        if (log) {
+            // The report can outgrow a 540dp-tall TV screen: it scrolls, and 重试 stays on screen.
+            Text(
+                detail,
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                color = TvColors.textDim,
+                modifier = Modifier.weight(1f, fill = false).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 20.dp),
+            )
+        } else {
+            Text(detail, style = MaterialTheme.typography.bodyMedium, color = TvColors.textDim, textAlign = TextAlign.Center, modifier = Modifier.padding(vertical = 20.dp))
+        }
         PillButton("重试", retry, Modifier.focusRequester(focus))
     }
-    LaunchedEffect(Unit) { runCatching { focus.requestFocus() } }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { focus.requestFocus() }
+    }
 }
 
 /** Unwraps modals to the layer underneath them. */
@@ -139,6 +154,7 @@ private fun ReadyRoot(vm: AppViewModel) {
     if (base == RemoteState.DetailSheet) holder.SaveableStateProvider("detail") { DetailScreen(vm, blocked = remote is RemoteState.Modal) }
     if (base is RemoteState.LongPlayer) LongPlayerScreen(vm, base)
     if (base is RemoteState.ShortFeed) ShortFeedScreen(vm, base)
+    if (base is RemoteState.Reader) ReaderScreen(vm, base)
     if (remote is RemoteState.Modal) {
         when (remote.kind) {
             ModalKind.PHONE_REMOTE -> PhoneRemoteModal(vm)
@@ -157,7 +173,7 @@ private fun BrowseLayout(vm: AppViewModel, railFocus: FocusRequester, contentFoc
                 MobileBrowseLayout(vm) { ContentPane(vm) }
             } else {
                 Row(Modifier.fillMaxSize()) {
-                    Rail(vm, railFocus)
+                    Rail(vm, railFocus, contentFocus)
                     Box(Modifier.weight(1f).fillMaxSize().padding(start = 8.dp, end = 12.dp, top = 8.dp)) {
                         ContentPane(vm)
                     }
@@ -183,7 +199,7 @@ private fun BrowseLayout(vm: AppViewModel, railFocus: FocusRequester, contentFoc
         ) {
             ContentPane(vm)
         }
-        Rail(vm, railFocus)
+        Rail(vm, railFocus, contentFocus)
     }
 }
 
@@ -320,10 +336,14 @@ private fun AccountModal(vm: AppViewModel) {
 @Composable
 private fun PhoneRemoteModal(vm: AppViewModel) {
     ModalFrame("手机扫码助手", vm::closeModal) {
-        if (vm.remoteWebUrl.isEmpty()) {
-            Text("内核没有开启局域网助手", color = TvColors.textDim)
-        } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
+        when {
+            vm.remoteWebUrl.isEmpty() -> Text("内核没有开启局域网助手", color = TvColors.textDim)
+            !phoneCanReach(vm.remoteWebUrl) -> Text(
+                "电视还没有局域网地址，手机扫码会连不上。请确认电视已连上 Wi-Fi 或网线，再点「重新获取地址」。",
+                style = MaterialTheme.typography.bodyMedium,
+                color = TvColors.danger,
+            )
+            else -> Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
                 QrCode(vm.remoteWebUrl, 200.dp)
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("用手机相机扫码（同一 Wi-Fi），无需装 App：", style = MaterialTheme.typography.bodyMedium, color = TvColors.text)
@@ -331,9 +351,15 @@ private fun PhoneRemoteModal(vm: AppViewModel) {
                         Text("· $it", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim)
                     }
                     Text(vm.remoteWebUrl, style = MaterialTheme.typography.labelSmall, color = TvColors.textFaint)
+                    Text(
+                        "扫码成功后电视会提示「手机已连接扫码助手」。打不开时：手机和电视要连同一个 Wi-Fi（不要用访客网络），手机先关掉代理/VPN。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TvColors.textDim,
+                    )
                 }
             }
         }
+        if (vm.remoteWebUrl.isNotEmpty()) PillButton("重新获取地址", vm::refreshRemoteUrl)
     }
 }
 

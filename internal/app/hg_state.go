@@ -250,6 +250,8 @@ type hgApp struct {
 	// Track (favorites, watch history & reservations)
 	trackTab    int  // 0 = 我的追剧, 1 = 最近观看, 2 = 我的预约
 	trackPicked bool // the user tapped a tab; until then an empty 我的追剧 yields to 最近观看
+	trackFilter int  // the pill of hgWatchPills picked over 我的追剧 and 最近观看
+	resFilter   int  // the pill of hgResPills picked over 我的预约
 	trackList   ui.ListState
 	trackRev    uint64
 	resRev      uint64
@@ -267,6 +269,7 @@ type hgApp struct {
 	hot          hg.HotSearch
 	hotLoaded    bool
 	hotLoading   bool
+	hotFailed    bool // waits for hgRetryIfErrored, not the next frame
 	sugs         []string
 	sugFor       string
 	sugSeq       int
@@ -427,6 +430,7 @@ func (a *app) hgPop() {
 		return
 	}
 	last := a.hg.stack[len(a.hg.stack)-1]
+	leftFeed := last.kind == hgPagePlayer && a.hg.player != nil && a.hg.player.feed
 	if last.kind == hgPagePlayer {
 		a.hgStopPlayer()
 	}
@@ -441,7 +445,11 @@ func (a *app) hgPop() {
 	a.hg.stack[len(a.hg.stack)-1] = nil
 	a.hg.stack = a.hg.stack[:len(a.hg.stack)-1]
 	if a.hg.root == hgRootFeed && len(a.hg.stack) == 0 {
-		a.hg.root = a.hg.feedFrom
+		if leftFeed {
+			a.hg.root = a.hg.feedFrom
+		} else { // back from 看完整 (#251): 刷剧 again on the drama it left
+			a.hgFeedEnsure()
+		}
 	}
 }
 
@@ -558,6 +566,10 @@ func (a *app) hgRetryIfErrored() {
 		return
 	}
 	h := a.hg
+	if h.hotFailed {
+		h.hotFailed = false
+		a.hgLoadHotSearch()
+	}
 	if p := h.top(); p != nil {
 		switch p.kind {
 		case hgPageSearch:
@@ -697,7 +709,7 @@ func (a *app) hgLoadDiscover(channel string, reset bool) {
 
 func (a *app) hgLoadHotSearch() {
 	h := a.hg
-	if h == nil || h.svc == nil || h.hotLoaded || h.hotLoading {
+	if h == nil || h.svc == nil || h.hotLoaded || h.hotLoading || h.hotFailed {
 		return
 	}
 	h.hotLoading = true
@@ -711,6 +723,7 @@ func (a *app) hgLoadHotSearch() {
 				return
 			}
 			h.hotLoading = false
+			h.hotFailed = err != nil
 			if err == nil {
 				h.hot = hot
 				h.hotLoaded = true
@@ -763,6 +776,16 @@ func (a *app) hgSuggest() {
 }
 
 func (a *app) hgSearch(query string) {
+	a.hgSearchWithFilter(query, hg.SearchAll, false)
+}
+
+// hgSearchFiltered opens hgPageSearch directly on filter without dispatching an
+// intermediate hg.SearchAll request first.
+func (a *app) hgSearchFiltered(query string, filter hg.SearchFilter) {
+	a.hgSearchWithFilter(query, filter, true)
+}
+
+func (a *app) hgSearchWithFilter(query string, filter hg.SearchFilter, forceFilter bool) {
 	q := strings.TrimSpace(query)
 	if q == "" {
 		return
@@ -777,8 +800,15 @@ func (a *app) hgSearch(query string) {
 		p = &hgPage{kind: hgPageSearch}
 		h.stack = append(h.stack, p)
 	} else if p.search.query == q {
+		if forceFilter && p.search.filter != filter {
+			a.hgSetSearchFilter(p, filter)
+		}
 		l := p.search.active()
-		if !l.loaded || l.err.Kind != hg.ErrKindNone {
+		if l == nil {
+			l = newHGSeriesList()
+			p.search.results[p.search.filter] = l
+		}
+		if !l.loading && (!l.loaded || l.err.Kind != hg.ErrKindNone) {
 			a.hgLoadSearch(p)
 		}
 		return
@@ -789,7 +819,8 @@ func (a *app) hgSearch(query string) {
 	p.title = "搜索：" + q
 	p.search = &hgSearchState{
 		query:   q,
-		results: map[hg.SearchFilter]*hgSeriesList{hg.SearchAll: newHGSeriesList()},
+		filter:  filter,
+		results: map[hg.SearchFilter]*hgSeriesList{filter: newHGSeriesList()},
 		ctx:     ctx,
 		cancel:  cancel,
 	}
@@ -1472,6 +1503,9 @@ func mergeHGSeries(base, detail hg.Series) hg.Series {
 	if detail.EpisodeCount > 0 {
 		out.EpisodeCount = detail.EpisodeCount
 	}
+	if detail.FollowCount > 0 {
+		out.FollowCount = detail.FollowCount
+	}
 	if out.IsUpcoming() {
 		out.Finished = false
 	} else if detail.Finished {
@@ -1482,6 +1516,13 @@ func mergeHGSeries(base, detail hg.Series) hg.Series {
 	}
 	if len(detail.Tags) > 0 {
 		out.Tags = detail.Tags
+	}
+	if detail.RelatedNovel != nil {
+		rn := *detail.RelatedNovel
+		if len(detail.RelatedNovel.Tags) > 0 {
+			rn.Tags = append([]string(nil), detail.RelatedNovel.Tags...)
+		}
+		out.RelatedNovel = &rn
 	}
 	return out
 }
@@ -1544,7 +1585,10 @@ func (a *app) hgSetFavorite(series hg.Series, on bool) {
 	a.hgSyncFavorite(series, on)
 }
 
-func (a *app) hgRemoveHistory(seriesID string) {
+// hgRemoveHistory takes a series out of 最近观看 on this device. A record
+// the account keeps stays there, but out of this list until the series is
+// played again (#348).
+func (a *app) hgRemoveHistory(seriesID string, inCloud bool) {
 	h := a.ensureHG()
 	if h.hist == nil || seriesID == "" {
 		return
@@ -1554,7 +1598,7 @@ func (a *app) hgRemoveHistory(seriesID string) {
 		a.toast = "删除观看记录失败：" + err.Error()
 		return
 	}
-	a.toast = "已删除观看记录"
+	a.toast = onOff(inCloud, "已从本机的最近观看移除，红果账号里的记录不变", "已删除观看记录")
 }
 
 func (a *app) hgOpenPerson(userID, name, avatarURL string) {

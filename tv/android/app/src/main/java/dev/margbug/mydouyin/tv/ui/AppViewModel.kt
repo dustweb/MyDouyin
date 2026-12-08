@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Context
 import android.content.ComponentCallbacks2
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -35,11 +36,14 @@ import dev.margbug.mydouyin.tv.core.LiveGroup
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.ModeInfo
+import dev.margbug.mydouyin.tv.core.NativeCrash
 import dev.margbug.mydouyin.tv.core.NativeReverseBridge
 import dev.margbug.mydouyin.tv.core.PairRequest
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.QrStart
+import dev.margbug.mydouyin.tv.core.ReadChapter
+import dev.margbug.mydouyin.tv.core.ReadProgress
 import dev.margbug.mydouyin.tv.core.SearchResponse
 import dev.margbug.mydouyin.tv.core.SuggestResponse
 import dev.margbug.mydouyin.tv.core.ToastLevel
@@ -60,6 +64,7 @@ import dev.margbug.mydouyin.tv.remote.RemoteState
 import dev.margbug.mydouyin.tv.remote.Transition
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.remote.openActionFor
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -69,6 +74,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 
 /** A value fetched from the core. */
@@ -85,6 +92,8 @@ sealed interface CoreUi {
     data object Ready : CoreUi
     data class Missing(val reason: String) : CoreUi
     data class Failed(val message: String) : CoreUi
+    /** The last start killed the process (#224); [report] is CoreRuntime.previousCrash's. */
+    data class Crashed(val report: String) : CoreUi
 }
 
 /** Content panes reachable from the rail; a channel's own kind decides how [FEED] renders. */
@@ -97,6 +106,14 @@ data class FeedState(
 )
 
 data class DetailUi(val card: MediaCard, val load: Load<Detail> = Load.Loading, val routeId: String = "", val group: Int = 0)
+
+/** The book open in the reader; [top] is the paragraph to scroll to once [chapter] shows ([READER_AT_END]: its last page). */
+data class ReaderUi(val book: MediaCard, val chapter: Load<ReadChapter>, val top: Int = 0, val gen: Int = 0)
+
+const val READER_AT_END = -1
+const val READER_FONT_MIN = 20
+const val READER_FONT_MAX = 44
+const val READER_FONT_DEFAULT = 28
 
 private fun MediaCard.reservationOnly() = extra["reservationOnly"] == JsonPrimitive(true)
 
@@ -113,20 +130,48 @@ data class PlaybackQueue(val cards: List<MediaCard>, val index: Int, val feedKey
     }
 }
 
-/** Live channels the player can step through with CH+/CH- or the channel list. */
+/** Live channels the player can step through with ↑↓, CH± or the channel list. */
 data class LiveList(val groups: List<Pair<String, List<MediaCard>>>, val index: Int) {
     val flat: List<MediaCard> get() = groups.flatMap { it.second }
+
+    /** The channel [delta] away, round past either end as a TV's channels go; null with no other channel. */
+    fun step(delta: Int): Int? {
+        val n = flat.size
+        return if (n < 2) null else ((index + delta) % n + n) % n
+    }
 }
 
 enum class KeyboardLayout { T9, LETTERS }
 
+/**
+ * The search box and its remote keyboard. Both layouts type real characters into [text]; on T9 a
+ * lettered key first opens [picking], its letters and digit to choose from (#305).
+ */
 data class SearchUi(
     val text: String = "",
-    val t9Digits: String = "",
     val layout: KeyboardLayout = KeyboardLayout.T9,
+    val picking: String? = null,
     val suggest: SuggestResponse = SuggestResponse(),
     val submission: SearchSubmission? = null,
-)
+) {
+    fun press(key: String): SearchUi =
+        if (layout == KeyboardLayout.T9 && T9.options(key).isNotEmpty()) copy(picking = key) else copy(text = text + key, picking = null)
+
+    fun pick(char: String) = copy(text = text + char, picking = null)
+    fun cancelPick() = copy(picking = null)
+    fun backspace() = copy(text = text.dropLast(1), picking = null)
+    fun withText(value: String) = copy(text = value, picking = null)
+
+    /** Switching layouts keeps what was typed: both type the same characters. */
+    fun toggleLayout() = copy(layout = if (layout == KeyboardLayout.T9) KeyboardLayout.LETTERS else KeyboardLayout.T9, picking = null)
+
+    /** The core answers a typed query without hot words; keep the last ones for [candidates]. */
+    fun withSuggest(r: SuggestResponse) = copy(suggest = if (r.hot.isEmpty()) r.copy(hot = suggest.hot) else r)
+
+    /** Words offered next to the keyboard: the source's suggestions, then recent and hot words matching [text]. */
+    fun candidates(): List<String> =
+        (suggest.suggestions + (suggest.recent + suggest.hot).filter { T9.matches(text, it) }).distinct()
+}
 
 data class SearchSubmission(
     val query: String,
@@ -144,6 +189,12 @@ data class ToastUi(val message: String, val level: ToastLevel, val id: Long)
 
 data class DiskUi(val sourceId: String, val sourceName: String, val path: List<String> = listOf("/"), val entries: Load<List<DiskEntry>> = Load.Loading)
 
+/** A phone can open the remote's QR code only when it names the TV's LAN address, not loopback (#306). */
+internal fun phoneCanReach(remoteWebUrl: String): Boolean {
+    val host = remoteWebUrl.substringAfter("://", "").substringBefore('/').substringBeforeLast(':')
+    return host.isNotEmpty() && host != "127.0.0.1" && host != "localhost"
+}
+
 /** Error code of MyTV calls made before any subscription is added (HTTP 409). */
 const val NEED_SOURCE = "need_source"
 
@@ -155,6 +206,27 @@ internal fun startupMode(lastModeId: String?, defaultMode: Mode, modes: List<Mod
     return Mode.fromId(lastModeId.orEmpty())?.takeIf { it in available }
         ?: defaultMode.takeIf { it in available }
         ?: Mode.TVBOX
+}
+
+/** Builds a D-pad channel switcher list, grouping Mode.LIVE rooms by their subscription group when >1 group exists. */
+internal fun liveListFor(card: MediaCard, list: List<MediaCard>): LiveList {
+    val lives = list.filter { it.isLive || it.source == Mode.LIVE }
+        .let { if (it.any { c -> c.source == card.source && c.id == card.id }) it else listOf(card) + it }
+        .distinctBy { "${it.source.id}:${it.id}" }
+    val groupNames = lives.map { it.extra["group"]?.jsonPrimitive?.contentOrNull.orEmpty() }
+    val distinctNonEmpty = groupNames.filter { it.isNotEmpty() }.distinct()
+    val groups = if (distinctNonEmpty.size > 1) {
+        val grouped = LinkedHashMap<String, MutableList<MediaCard>>()
+        lives.forEachIndexed { i, c ->
+            val g = groupNames[i].ifEmpty { "其他" }
+            grouped.getOrPut(g) { mutableListOf() }.add(c)
+        }
+        grouped.entries.map { it.key to it.value.toList() }
+    } else {
+        listOf("" to lives)
+    }
+    val flatIndex = groups.flatMap { it.second }.indexOfFirst { it.source == card.source && it.id == card.id }.coerceAtLeast(0)
+    return LiveList(groups, flatIndex)
 }
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
@@ -248,7 +320,20 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         private set
 
     init {
-        startCore()
+        val app = getApplication<Application>()
+        // Starting again would only crash again: show why, and start on 重试.
+        val dataDir = CoreRuntime.dataDir(app)
+        val device = CoreRuntime.deviceLine(app)
+        val crash = CoreRuntime.previousCrash(dataDir, device, nativeLines = null)
+        if (crash == null) {
+            startCore()
+        } else {
+            core = CoreUi.Crashed(crash)
+            viewModelScope.launch {
+                val native = NativeCrash.readCrashBuffer()
+                if (core is CoreUi.Crashed) CoreRuntime.previousCrash(dataDir, device, native)?.let { core = CoreUi.Crashed(it) }
+            }
+        }
     }
 
     fun startCore() {
@@ -272,7 +357,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                     selectMode(startupMode(lastModeId, settings.defaultMode, modes))
                     refreshHistory()
                     launch { refreshCompanion() }
-                    launch { runCatching { c.health() }.onSuccess { if (it.remoteWebUrl.isNotEmpty()) remoteWebUrl = it.remoteWebUrl } }
+                    refreshRemoteUrl()
                 }
             }
         }
@@ -300,9 +385,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         return apply(RemoteMachine.onKey(remote, input))
     }
 
-    /** Back inside a pane with its own depth (disk folders, the pairing pad) steps back there first. */
+    /** Back inside a pane with its own depth (disk folders, the pairing pad, the T9 letter picker) steps back there first. */
     private fun backInsidePage(): Boolean = when {
         page == Page.COMPANION && pairing != null -> { cancelPairing(); true }
+        page == Page.SEARCH && search.picking != null -> { cancelPick(); true }
         page == Page.FEED && currentChannel()?.kind == ChannelKind.DISK && disk != null -> diskUp()
         else -> false
     }
@@ -310,7 +396,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     /** Number keys on remotes that have them: the pairing code, else the T9 keyboard. */
     fun onDigit(digit: String): Boolean = when {
         page == Page.COMPANION && pairing != null -> { pairDigit(digit); true }
-        page == Page.SEARCH && remote == RemoteState.BrowseContent -> { typeKey(digit); true }
+        page == Page.SEARCH && remote == RemoteState.BrowseContent -> { pressKey(digit); true }
         else -> false
     }
 
@@ -351,6 +437,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is Effect.FeedStep -> shortStep(effect.delta)
             is Effect.VideoStep -> videoStep(effect.delta)
             is Effect.ChannelStep -> liveStep(effect.delta)
+            is Effect.PageStep -> turnPage(effect.delta)
+            Effect.CloseReader -> closeReader()
         }
     }
 
@@ -367,7 +455,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             is CoreEvent.RemoteOpen -> {
                 leaveOverlays()
-                openCard(MediaCard(source = event.source, id = event.id, extra = buildJsonObject { if (event.url.isNotEmpty()) put("url", event.url) }))
+                openCard(MediaCard(source = event.source, id = event.id, isLive = event.source == Mode.LIVE, extra = buildJsonObject { if (event.url.isNotEmpty()) put("url", event.url) }))
             }
             is CoreEvent.SourceAdded -> {
                 showToast("手机已添加片源：${event.name.ifEmpty { event.kind }}")
@@ -379,11 +467,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             is CoreEvent.RemoteKeyPressed -> _injectKeys.tryEmit(event.key)
             is CoreEvent.Handoff -> {
                 leaveOverlays()
-                showToast("已从电脑接力：${event.card.title}")
+                val label = if (event.card.source == Mode.LIVE) "正在播放直播：${event.card.title}" else "已从电脑接力：${event.card.title}"
+                showToast(label)
+                if (event.card.isLive || event.card.source == Mode.LIVE) {
+                    val candidates = feeds.values.flatMap { it.load.valueOrNull?.items.orEmpty() }.filter { it.source == event.card.source }
+                    liveList = liveListFor(event.card, candidates)
+                }
                 // `episode` here is the 0-based index (internal/companion Handoff); the card's is 1-based.
                 val req = PlayRequest(event.card.source, event.card.id, episodeIndex = event.episode, extra = event.card.extra)
                 playOrigin = event.card
-                play(req, live = event.card.isLive, startAtSec = event.positionSec)
+                play(req, live = event.card.isLive || event.card.source == Mode.LIVE, startAtSec = event.positionSec)
             }
             is CoreEvent.CompanionChanged -> companion = companion.copy(paired = event.paired, online = event.online, peerName = event.peerName)
             is CoreEvent.AuthUpdated -> {
@@ -414,6 +507,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun leaveOverlays() {
         when (remote) {
             is RemoteState.LongPlayer, is RemoteState.ShortFeed -> intent(UiIntent.ClosePlayer)
+            is RemoteState.Reader -> intent(UiIntent.CloseReader)
             else -> Unit
         }
         if (remote is RemoteState.Modal) intent(UiIntent.CloseModal)
@@ -505,7 +599,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         page = p
         when (p) {
             Page.HISTORY -> refreshHistory()
-            Page.SETTINGS -> viewModelScope.launch { refreshAuth() }
+            Page.SETTINGS -> {
+                viewModelScope.launch { refreshAuth() }
+                if (update == UpdateUi.Idle) checkUpdate()
+            }
             Page.COMPANION -> viewModelScope.launch { refreshCompanion() }
             Page.SEARCH -> if (search.suggest.hot.isEmpty()) loadSuggest()
             Page.FEED -> Unit
@@ -601,8 +698,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 play(requestFor(card), live = false)
             }
             OpenAction.LIVE_PLAYER -> {
-                val lives = list.filter { it.isLive }.ifEmpty { listOf(card) }
-                liveList = LiveList(listOf("" to lives), lives.indexOf(card).coerceAtLeast(0))
+                liveList = liveListFor(card, list)
                 playOrigin = card
                 play(requestFor(card), live = true)
             }
@@ -621,9 +717,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private var playOrigin: MediaCard? = null
 
     fun openDetail(card: MediaCard) {
-        val c = client ?: return
         detail = DetailUi(card)
         intent(UiIntent.OpenDetail)
+        fetchDetail(card)
+    }
+
+    private fun fetchDetail(card: MediaCard) {
+        val c = client ?: return
         viewModelScope.launch {
             val r = runCatching { c.detail(card) }
             val d = detail ?: return@launch
@@ -644,6 +744,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val route = det.routes.firstOrNull { it.id == d.routeId } ?: det.routes.firstOrNull()
         val ep = route?.episodes?.firstOrNull { it.index == episodeIndex }
         val card = det.card ?: d.card
+        if (card.source == Mode.FANQIE) return openReader(card, if (resume) "" else ep?.id.orEmpty())
         playOrigin = card
         val req = PlayRequest(card.source, card.id, routeId = route?.id.orEmpty(), episodeIndex = episodeIndex, episodeId = ep?.id.orEmpty(), extra = card.extra)
         play(req, live = card.isLive, startAtSec = if (resume) det.resumePositionSec else 0)
@@ -661,7 +762,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val c = client ?: return
         viewModelScope.launch {
             runCatching { c.interact(InteractRequest(card.source, card.id, action, target, card.authorId)) }
-                .onSuccess { a -> detail = detail?.copy(load = Load.Ready(det.copy(collected = a.collected, followed = a.followed))) }
+                .onSuccess { a ->
+                    detail = detail?.copy(load = Load.Ready(det.copy(collected = a.collected, followed = a.followed)))
+                    if (card.source == Mode.FANQIE) invalidateMode(Mode.FANQIE) // 书架 shows it at once
+                }
                 .onFailure(::showError)
         }
     }
@@ -698,12 +802,14 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun switchQuality(id: String) {
         val r = playback.request ?: return
-        resolve(r.copy(quality = id), (playback.positionMs() / 1000).toInt())
+        val resumeSec = if (playback.session?.isLive == true) null else (playback.positionMs() / 1000).toInt()
+        resolve(r.copy(quality = id), resumeSec)
     }
 
     fun switchRoute(id: String) {
         val r = playback.request ?: return
-        resolve(r.copy(routeId = id), (playback.positionMs() / 1000).toInt())
+        val resumeSec = if (playback.session?.isLive == true) null else (playback.positionMs() / 1000).toInt()
+        resolve(r.copy(routeId = id), resumeSec)
     }
 
     fun playEpisode(index: Int) {
@@ -766,17 +872,23 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun stepQueue(delta: Int) {
-        val q = playbackQueue?.step(delta)
-        if (q == null) {
-            showToast(if (delta > 0) "没有更多了" else "已经是第一个")
-            return
+        val now = playbackQueue ?: return
+        val q = now.step(delta)
+        if (q != null) {
+            playbackQueue = q
+            playQueuedCard()
         }
-        playbackQueue = q
-        playQueuedCard()
-        val key = q.feedKey
-        if (key != null && q.index >= q.cards.size - 3) {
+        // Near the end, and at it too: a page that brought nothing playable (图文 are left out) or had not come
+        // yet left ↓ only saying 没有更多了, with the list stuck at a card or two (#267).
+        val at = q ?: now
+        val key = at.feedKey
+        if (key != null && (q != null || delta > 0) && at.index >= at.cards.size - 3) {
             val (m, ch) = key.split('/', limit = 2)
             Mode.fromId(m)?.let { loadMore(it, ch) }
+        }
+        if (q == null) {
+            val more = delta > 0 && key != null && feeds[key]?.load?.valueOrNull?.hasMore == true
+            showToast(if (delta < 0) "已经是第一个" else if (more) "正在加载更多…" else "没有更多了")
         }
     }
 
@@ -814,6 +926,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { c.interact(InteractRequest(s.source, s.id, action, target, authorIdOf(s))) }
                 .onSuccess { a ->
                     if (playback.session?.sessionId == s.sessionId) playback.updateActions(a)
+                    if (s.source == Mode.LIVE && action == InteractAction.FOLLOW) {
+                        invalidateMode(Mode.LIVE)
+                        if (mode == Mode.LIVE) loadChannels(Mode.LIVE)
+                    }
                     showToast(actionToast(action, a))
                 }
                 .onFailure(::showError)
@@ -841,11 +957,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         resolve(requestFor(card))
     }
 
+    /** ↑↓, CH± or a swipe on live (#352): the channel's name shows at once, before its stream resolves. */
     private fun liveStep(delta: Int) {
         val l = liveList ?: return
-        val n = l.flat.size
-        if (n == 0) return
-        playLiveChannel(((l.index + delta) % n + n) % n)
+        val i = l.step(delta) ?: return showToast("没有别的直播可以切换")
+        val card = l.flat[i]
+        showToast("${i + 1}/${l.flat.size}  " + listOf(card.author, card.title).filter { it.isNotEmpty() }.joinToString(" · "))
+        playLiveChannel(i)
     }
 
     /** MyTV live channels become cards so every live source shares one player path. */
@@ -865,31 +983,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     // ---------------------------------------------------------------- search
 
-    fun typeKey(key: String) {
-        search = when (search.layout) {
-            KeyboardLayout.T9 -> search.copy(t9Digits = search.t9Digits + key)
-            KeyboardLayout.LETTERS -> search.copy(text = search.text + key)
-        }
-        loadSuggest()
-    }
-
-    fun backspace() {
-        search = when (search.layout) {
-            KeyboardLayout.T9 -> search.copy(t9Digits = search.t9Digits.dropLast(1))
-            KeyboardLayout.LETTERS -> search.copy(text = search.text.dropLast(1))
-        }
-        loadSuggest()
-    }
-
-    fun setSearchText(text: String) {
-        search = search.copy(text = text, t9Digits = "")
-        loadSuggest()
-    }
-
+    /** An on-screen key or a remote's number key: types it, or opens its T9 letter picker. */
+    fun pressKey(key: String) = edit(search.press(key))
+    fun pickLetter(char: String) = edit(search.pick(char))
+    fun cancelPick() = edit(search.cancelPick())
+    fun backspace() = edit(search.backspace())
+    fun setSearchText(text: String) = edit(search.withText(text))
     fun clearInput() = setSearchText("")
+    fun toggleKeyboard() = edit(search.toggleLayout())
 
-    fun toggleKeyboard() {
-        search = search.copy(layout = if (search.layout == KeyboardLayout.T9) KeyboardLayout.LETTERS else KeyboardLayout.T9, text = "", t9Digits = "")
+    private fun edit(next: SearchUi) {
+        val typed = next.text != search.text
+        search = next
+        if (typed) loadSuggest()
     }
 
     private var suggestJob: Job? = null
@@ -904,16 +1010,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             delay(250)
             runCatching { c.suggest(q, currentMode) }.onSuccess {
                 ensureActive()
-                search = search.copy(suggest = it)
+                search = search.withSuggest(it)
             }
         }
-    }
-
-    /** Words offered next to the keyboard: suggestions, then hot and recent, filtered by the T9 digits. */
-    fun candidates(): List<String> {
-        val s = search
-        val pool = (s.suggest.suggestions + s.suggest.recent + s.suggest.hot).distinct()
-        return if (s.layout == KeyboardLayout.T9 && s.t9Digits.isNotEmpty()) pool.filter { T9.matches(s.t9Digits, it) } else pool
     }
 
     fun submitSearch(query: String, allSources: Boolean = false) {
@@ -963,6 +1062,73 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 .onFailure(::showError)
         }
+    }
+
+    // ---------------------------------------------------------------- app update (#304)
+
+    var update by mutableStateOf<UpdateUi>(UpdateUi.Idle)
+        private set
+    private var updateJob: Job? = null
+
+    fun checkUpdate() {
+        val c = client ?: return
+        if (update is UpdateUi.Checking || update is UpdateUi.Downloading) return
+        update = UpdateUi.Checking
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            update = runCatching { c.checkUpdate(Build.SUPPORTED_ABIS.toList()) }
+                .fold(::checked) { UpdateUi.Failed("检查失败：" + errorOf(it).message) }
+        }
+    }
+
+    /** Downloads the found release's APK, following the core's progress, then opens the installer. */
+    fun downloadUpdate() {
+        val c = client ?: return
+        val u = update.release ?: return
+        if (update is UpdateUi.Downloading) return
+        update = UpdateUi.Downloading(u, 0, 0)
+        updateJob?.cancel()
+        updateJob = viewModelScope.launch {
+            var d = runCatching { c.startUpdateDownload(u.asset) }
+                .getOrElse { update = UpdateUi.Failed("下载失败：" + errorOf(it).message, u); return@launch }
+            while (true) {
+                update = downloadStep(u, d)
+                if (d.state != "downloading") break
+                delay(500)
+                d = runCatching { c.updateDownload() }
+                    .getOrElse { update = UpdateUi.Failed("下载失败：" + errorOf(it).message, u); return@launch }
+            }
+            installUpdate()
+        }
+    }
+
+    fun cancelUpdate() {
+        val c = client ?: return
+        val u = update.release ?: return
+        updateJob?.cancel()
+        update = UpdateUi.Found(u)
+        viewModelScope.launch { runCatching { c.cancelUpdateDownload() } }
+    }
+
+    /** Opens the system installer on the checked APK, or asks for the permission Android 8 wants first. */
+    fun installUpdate() {
+        val r = update as? UpdateUi.Ready ?: return
+        val app = getApplication<Application>()
+        update = when {
+            !ApkInstall.allowed(app) -> r.copy(needsPermission = true)
+            ApkInstall.start(app, File(r.path)) -> r.copy(needsPermission = false)
+            else -> UpdateUi.Failed("这台设备没有系统安装器，打不开安装包", r.update)
+        }
+    }
+
+    fun allowInstalls() {
+        if (!ApkInstall.openPermissionSettings(getApplication())) showToast("请在系统设置 → 安全里允许 MyDouyin 安装未知应用")
+    }
+
+    /** Back from the system page that grants the install permission: carry on installing. */
+    fun onResumed() {
+        val r = update as? UpdateUi.Ready ?: return
+        if (r.needsPermission && ApkInstall.allowed(getApplication())) installUpdate()
     }
 
     // ---------------------------------------------------------------- settings & accounts
@@ -1098,7 +1264,16 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun openPhoneRemote() = intent(UiIntent.OpenModal(ModalKind.PHONE_REMOTE))
+    fun openPhoneRemote() {
+        intent(UiIntent.OpenModal(ModalKind.PHONE_REMOTE))
+        refreshRemoteUrl()
+    }
+
+    /** The core finds the TV's LAN address again: Wi-Fi may have come up or changed since it started (#306). */
+    fun refreshRemoteUrl() {
+        val c = client ?: return
+        viewModelScope.launch { runCatching { c.health() }.onSuccess { if (it.remoteWebUrl.isNotEmpty()) remoteWebUrl = it.remoteWebUrl } }
+    }
     fun closeModal() = intent(UiIntent.CloseModal)
 
     // ---------------------------------------------------------------- companion
@@ -1176,6 +1351,118 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val c = client ?: return
         viewModelScope.launch {
             runCatching { c.unpair() }.onSuccess { showToast("已解除配对"); refreshCompanion() }.onFailure(::showError)
+        }
+    }
+
+    // ---------------------------------------------------------------- MyFanqie reader
+
+    var reader by mutableStateOf<ReaderUi?>(null)
+        private set
+    private val readerPrefs = app.getSharedPreferences("reader", Context.MODE_PRIVATE)
+    var readerFontSp by mutableIntStateOf(readerPrefs.getInt("fontSp", READER_FONT_DEFAULT))
+        private set
+    private val _readerPages = MutableSharedFlow<Int>(extraBufferCapacity = 8)
+    /** Page turns for the reader's list to scroll; at a chapter's end it calls [turnChapter]. */
+    val readerPages: SharedFlow<Int> = _readerPages
+    /** The paragraph at the top of the reader now. */
+    private var readerAt = 0
+    private var readerSaveJob: Job? = null
+    private var readerNext: ReadChapter? = null
+
+    /** Opens [book] at [itemId], or where it was left when empty. */
+    fun openReader(book: MediaCard, itemId: String = "") {
+        intent(UiIntent.OpenReader)
+        loadChapter(book, itemId, atEnd = false)
+    }
+
+    private fun loadChapter(book: MediaCard, itemId: String, atEnd: Boolean) {
+        val c = client ?: return
+        val gen = (reader?.gen ?: 0) + 1
+        val ready = readerNext?.takeIf { itemId.isNotEmpty() && it.itemId == itemId }
+        readerNext = null
+        if (ready != null) return showChapter(book, ready, atEnd, gen)
+        reader = ReaderUi(book, Load.Loading, gen = gen)
+        viewModelScope.launch {
+            val r = runCatching { c.readChapter(book.id, itemId) }
+            if (reader?.gen != gen) return@launch
+            r.fold({ showChapter(book, it, atEnd, gen) }, { reader = ReaderUi(book, Load.Failed(errorOf(it)), gen = gen) })
+        }
+    }
+
+    private fun showChapter(book: MediaCard, ch: ReadChapter, atEnd: Boolean, gen: Int) {
+        readerAt = if (atEnd) ch.paragraphs.lastIndex.coerceAtLeast(0) else ch.paragraph
+        reader = ReaderUi(book, Load.Ready(ch), top = if (atEnd) READER_AT_END else ch.paragraph, gen = gen)
+        saveReading()
+        if (ch.nextId.isEmpty()) return
+        val c = client ?: return
+        viewModelScope.launch {
+            val next = runCatching { c.readChapter(book.id, ch.nextId) }.getOrNull()
+            if (reader?.gen == gen) readerNext = next
+        }
+    }
+
+    /** A page turn from the remote or a tap; a chapter that failed to load loads again. */
+    fun turnPage(delta: Int) {
+        val r = reader ?: return
+        when (r.chapter) {
+            is Load.Ready -> _readerPages.tryEmit(delta)
+            is Load.Failed -> loadChapter(r.book, "", atEnd = false)
+            Load.Loading -> Unit
+        }
+    }
+
+    /** Past either end of a chapter: the next one from its top, the previous from its last page. */
+    fun turnChapter(delta: Int, atEnd: Boolean = delta < 0) {
+        val r = reader ?: return
+        val ch = r.chapter.valueOrNull ?: return
+        val id = if (delta > 0) ch.nextId else ch.prevId
+        if (id.isEmpty()) return showToast(if (delta > 0) "已经是最后一章了" else "已经是第一章了")
+        loadChapter(r.book, id, atEnd)
+    }
+
+    /** 目录 in the reader's panel: the book's detail page, whose contents pick a chapter. */
+    fun readerContents() {
+        val book = reader?.book ?: return
+        intent(UiIntent.CloseReader)
+        openDetail(book)
+    }
+
+    /** The reader's list settled with [paragraph] on top; saved once it rests 1.5 s. */
+    fun onReaderAt(paragraph: Int) {
+        if (paragraph == readerAt) return
+        readerAt = paragraph
+        readerSaveJob?.cancel()
+        readerSaveJob = viewModelScope.launch {
+            delay(1_500)
+            saveReading()
+        }
+    }
+
+    private fun saveReading(): Job? {
+        readerSaveJob?.cancel()
+        val ch = reader?.chapter?.valueOrNull ?: return null
+        val c = client ?: return null
+        val p = ReadProgress(ch.bookId, ch.itemId, readerAt)
+        return viewModelScope.launch { runCatching { c.saveReadProgress(p) } }
+    }
+
+    fun setReaderFont(delta: Int) {
+        readerFontSp = (readerFontSp + delta).coerceIn(READER_FONT_MIN, READER_FONT_MAX)
+        readerPrefs.edit().putInt("fontSp", readerFontSp).apply()
+    }
+
+    /** Leaving the reader: once the place is saved, the detail page and the shelves show it. */
+    private fun closeReader() {
+        val book = reader?.book
+        val saved = saveReading()
+        reader = null
+        readerNext = null
+        viewModelScope.launch {
+            saved?.join()
+            invalidateMode(Mode.FANQIE)
+            refreshHistory()
+            val d = detail
+            if (book != null && d != null && d.card.id == book.id) fetchDetail(d.card)
         }
     }
 

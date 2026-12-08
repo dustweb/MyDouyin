@@ -1,7 +1,8 @@
 // Package core is MyDouyin's headless core for the Android TV app: the seven
 // modes' pure-Go clients behind an authenticated HTTP/WebSocket API on
 // 127.0.0.1, the loopback media proxy, the phone's web remote on the LAN,
-// and the paired desktop companion. docs/tv-core-contract.md is its API.
+// and the paired desktop companion. Wire types and routes are verified by
+// internal/core/contract_test.go and tv/android ContractJsonTest.kt.
 package core
 
 import (
@@ -58,10 +59,13 @@ type Core struct {
 
 	api    *http.Server
 	remote *http.Server
+	// remotePort is the phone remote's port on every interface.
+	remotePort string
 	// remoteKey is the phone remote's secret, in the URL its QR code holds.
 	remoteKey string
 	comp      *companionState
 	hidden    *hiddenStore
+	update    tvUpdater
 
 	mu       sync.Mutex
 	sessions []*PlayScope // newest last; the oldest beyond keepSessions are released
@@ -83,6 +87,8 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 			return nil, err
 		}
 	}
+	// An update APK has served its purpose once the core starts again (#304).
+	_ = os.RemoveAll(filepath.Join(cacheDir, "update"))
 	for k, v := range map[string]string{"HOME": dataDir, "XDG_CONFIG_HOME": dataDir, "XDG_CACHE_HOME": cacheDir} {
 		os.Setenv(k, v)
 	}
@@ -119,6 +125,7 @@ func Start(dataDir, cacheDir string, cfg Config) (*Core, error) {
 	for _, m := range modes {
 		c.modes[m] = &lazyMode{mode: m}
 	}
+	registerEnvCore(c.env, c)
 	if err := c.listen(); err != nil {
 		c.Stop()
 		return nil, err
@@ -147,12 +154,22 @@ func (c *Core) listen() error {
 		if err != nil {
 			return err
 		}
-		_, port, _ := net.SplitHostPort(rl.Addr().String())
-		c.info.RemoteWebURL = "http://" + net.JoinHostPort(lanIP(), port) + "/remote?k=" + c.remoteKey
+		_, c.remotePort, _ = net.SplitHostPort(rl.Addr().String())
 		c.remote = &http.Server{Handler: c.remoteRoutes(), ReadHeaderTimeout: 10 * time.Second}
 		go c.remote.Serve(rl)
+		c.info.RemoteWebURL = c.remoteWebURL()
 	}
 	return nil
+}
+
+// remoteWebURL is the phone remote's address for the QR code, found again
+// on each call: a TV that started before its Wi-Fi came up, or moved to
+// another network, still shows one the phone can reach.
+func (c *Core) remoteWebURL() string {
+	if c.remote == nil {
+		return ""
+	}
+	return "http://" + net.JoinHostPort(lanIP(), c.remotePort) + "/remote?k=" + c.remoteKey
 }
 
 type lanIface struct {
@@ -170,9 +187,16 @@ func lanIP() string {
 	}
 	all, _ := net.Interfaces()
 	var ifaces []lanIface
+	listed := false
 	for _, iface := range all {
 		addrs, _ := iface.Addrs()
 		ifaces = append(ifaces, lanIface{iface.Name, iface.Flags, addrs})
+		listed = listed || len(addrs) > 0
+	}
+	if !listed { // Android 11+ denies the netlink socket behind net.Interfaces (#306)
+		if alt, err := ifconfIfaces(); err == nil {
+			ifaces = alt
+		}
 	}
 	return pickLANIP(routeIP, ifaces)
 }
@@ -269,6 +293,7 @@ func (c *Core) Stop() {
 	c.profileMu.Lock()
 	c.resetModes()
 	c.profileMu.Unlock()
+	unregisterEnvCore(c.env)
 	if c.env.hub != nil {
 		_ = c.env.hub.Flush()
 	}
@@ -318,6 +343,13 @@ func (c *Core) signInMode(m Mode) adapter {
 	if a := c.modes[m].loaded(); a != nil {
 		return a
 	}
+	if m == ModeLive {
+		if !hasLiveCookieFiles(c.env.profileDir) {
+			return nil
+		}
+		a, _ := c.modeLocked(m)
+		return a
+	}
 	f, ok := sessionFiles[m]
 	if !ok {
 		return nil
@@ -327,6 +359,30 @@ func (c *Core) signInMode(m Mode) adapter {
 	}
 	a, _ := c.modeLocked(m)
 	return a
+}
+
+var envCores sync.Map // *env -> *Core
+
+func registerEnvCore(e *env, c *Core) {
+	if e != nil && c != nil {
+		envCores.Store(e, c)
+	}
+}
+
+func unregisterEnvCore(e *env) {
+	if e != nil {
+		envCores.Delete(e)
+	}
+}
+
+// peerMode returns another mode's adapter on the same Core so ModeLive shares
+// Bilibili's and Douyin's configured clients without duplicating sessions.
+func (e *env) peerMode(m Mode) (adapter, error) {
+	v, ok := envCores.Load(e)
+	if !ok {
+		return nil, errors.New("core not registered")
+	}
+	return v.(*Core).modeLocked(m)
 }
 
 // addSession keeps s and releases the sessions it pushes out.

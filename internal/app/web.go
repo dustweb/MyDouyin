@@ -59,6 +59,34 @@ var safariUA = func() string {
 	return ""
 }()
 
+// Douyin's security SDK holds back the page's every request, fetches
+// included, until the document has seen a mousemove; held back, a read
+// times out as dy.ErrVerify (#363). On macOS the page never sees one by
+// itself: hidden, it is out of the pointer's way, and shown as the
+// verification panel, it sees one only once the user moves the mouse, so
+// the panel came up for a moment at every first read of the comments, and
+// stayed, with a captcha, for a user who did not touch the mouse.
+// Windows' surface sends the web view every move (SendMouseInput), so
+// both are "" there.
+//
+// pointerSeenJS, preloaded into each document, notes a move of the real
+// pointer. pointerWarmJS, run once the page's SDKs are ready (page), gives
+// a document that saw none one move at its middle and the SDK 0.3 s to let
+// its requests go; a document that saw one, real or given, gets none, so a
+// captcha the user solves sees only the user's moves.
+var pointerSeenJS, pointerWarmJS = func() (string, string) {
+	if runtime.GOOS != "darwin" {
+		return "", ""
+	}
+	return `addEventListener("mousemove", e => { if (e.isTrusted) window.__mdPointerSeen = true; }, { capture: true, passive: true });`,
+		`if (!window.__mdPointerSeen) {
+  window.__mdPointerSeen = true;
+  document.dispatchEvent(new MouseEvent("mousemove", { clientX: Math.round(innerWidth / 2), clientY: Math.round(innerHeight / 2), bubbles: true }));
+  await new Promise(r => setTimeout(r, 300));
+}
+return "";`
+}()
+
 // call runs fn on the UI goroutine and waits for it; not from there.
 // On a real window it uses RunOnMain so non-visual state updates (web busy/idle)
 // do not trigger redundant full UI frame redraws.
@@ -88,7 +116,7 @@ func (w *web) open(url string) error {
 	if w.a.win == nil {
 		return errors.New("窗口还没打开")
 	}
-	v, err := w.a.win.NewWebView(mygo.WebViewOptions{URL: url, Page: mygo.PageOptions{UserAgentSuffix: safariUA, Session: w.session.Load()}})
+	v, err := w.a.win.NewWebView(mygo.WebViewOptions{URL: url, Page: mygo.PageOptions{UserAgentSuffix: safariUA, Session: w.session.Load(), PreloadScript: pointerSeenJS}})
 	if err != nil {
 		return err
 	}
@@ -232,6 +260,10 @@ func (w *web) page(ctx context.Context) (*mygo.Page, error) {
 		if err == nil {
 			switch state {
 			case "ready":
+				if pointerWarmJS != "" {
+					// Fails only with the document going, which the script after it finds.
+					_, _ = p.EvalContext(ctx, pointerWarmJS)
+				}
 				return p, nil
 			case "fallback":
 				if startedSign && ctx.Err() == nil {
@@ -760,6 +792,7 @@ func (a *app) finishLogin(gen int, confirmed bool) {
 		a.signedIn = true
 		a.toast = "已登录"
 		a.loadAccount()
+		a.liveReloadPlatformCells("douyin")
 		go a.c.RefreshGuard()
 	})
 }
@@ -803,17 +836,17 @@ func (a *app) loginPanel(c *ui.Context) {
 	ui.DialogBase(c.Key("login"), &a.loginOpen, func(back, panel ui.Element) {
 		back.Background(ui.RGBA(0, 0, 0, 0.55))
 		panel.Radius(16).Clip().Background(pal.popover).Border(1, pal.popoverBd).
-			Shadow(0, 10, 30, -6, pal.cardShadow).Label("扫码登录抖音")
+			Shadow(0, 10, 30, -6, pal.cardShadow).Label(tl("扫码登录抖音"))
 		if verify {
 			w, h := c.Size()
 			panel.Width(min(960, w-48)).Height(min(660, h-48))
 			ui.Row(c).Height(52).PaddingX(18).Gap(12).AlignItems(ui.Center).Children(func() {
 				if l.hint != "" {
-					ui.Text(c, l.hint).FontSize(13).FontWeight(600).TextColor(pal.accent).Grow(1)
+					ui.Text(c, tl(l.hint)).FontSize(13).FontWeight(600).TextColor(pal.accent).Grow(1)
 				} else {
-					ui.Text(c, "请在下方完成登录或身份验证").FontSize(14).FontWeight(600).TextColor(pal.strong).Grow(1)
+					ui.Text(c, tl("请在下方完成登录或身份验证")).FontSize(14).FontWeight(600).TextColor(pal.strong).Grow(1)
 				}
-				if ui.Button(c.Key("later"), "以后再说").Clicked() {
+				if ui.Button(c.Key("later"), tl("以后再说")).Clicked() {
 					a.loginOpen = false
 				}
 			})
@@ -826,7 +859,7 @@ func (a *app) loginPanel(c *ui.Context) {
 		}
 		ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Background(pal.popover).
 			Padding(22, 24, 20, 24).Gap(14).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, "扫码登录抖音").FontSize(17).FontWeight(700).TextColor(pal.strong)
+			ui.Text(c, tl("扫码登录抖音")).FontSize(17).FontWeight(700).TextColor(pal.strong)
 			ui.Box(c).Size(220, 220).Radius(12).Background(white).Border(1, pal.hairline).Center().Children(func() {
 				if l.qr != nil {
 					ui.Image(c, l.qr).Size(196, 196).Opacity(onOff(strings.HasPrefix(l.status, "已扫码"), float32(0.25), 1))
@@ -834,20 +867,20 @@ func (a *app) loginPanel(c *ui.Context) {
 					ui.Spinner(c).TextColor(ui.Hex("#6b7280"))
 				}
 			})
-			ui.Text(c, l.status).FontSize(13.5).TextColor(pal.text)
-			ui.Text(c, "登录后可以点赞、收藏、发弹幕，看关注和我的").FontSize(11.5).TextColor(pal.faint)
+			ui.Text(c, tl(l.status)).FontSize(13.5).TextColor(pal.text)
+			ui.Text(c, tl("登录后可以点赞、收藏、发弹幕，看关注和我的")).FontSize(11.5).TextColor(pal.faint)
 			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 				if l.qrSlow && l.qr == nil {
-					if ui.Button(c.Key("retry"), "重试").Clicked() {
+					if ui.Button(c.Key("retry"), tl("重试")).Clicked() {
 						a.reloadLogin()
 					}
 				}
 				if a.web.v != nil && (l.qr != nil || l.qrSlow) {
-					if ui.Button(c.Key("weblogin"), "网页登录").Clicked() {
+					if ui.Button(c.Key("weblogin"), tl("网页登录")).Clicked() {
 						l.verify = true
 					}
 				}
-				if ui.Button(c.Key("later"), "以后再说").Clicked() {
+				if ui.Button(c.Key("later"), tl("以后再说")).Clicked() {
 					a.loginOpen = false
 				}
 			})

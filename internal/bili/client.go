@@ -26,7 +26,7 @@ import (
 const (
 	// DefaultUA intentionally uses pure Chrome without an "Edg/" brand suffix,
 	// which triggers elevated -352 risk-control responses on Bilibili Web APIs.
-	DefaultUA      = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	DefaultUA          = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 	defaultBaseURL     = "https://api.bilibili.com"
 	defaultLiveBaseURL = "https://api.live.bilibili.com"
 	defaultSugURL      = "https://s.search.bilibili.com"
@@ -46,6 +46,11 @@ const (
 	dmMaxSegments     = 60   // six hours: the whole of any film or episode
 	dmMaxPerSegment   = 3000 // each six minutes its own share, so a busy start never crowds out the rest
 )
+
+// mediaHostTimeout bounds each wait on one CDN host: connecting, the TLS
+// handshake and the response's headers. Two dead hosts and a live third fit
+// in the player's 12 s per stream; Windows resends a lost SYN at 3 s.
+const mediaHostTimeout = 5 * time.Second
 
 var htmlTagPattern = regexp.MustCompile(`<[^>]+>`)
 
@@ -99,7 +104,11 @@ func New(cfg Config) *Client {
 		}
 		// Media streaming uses no whole-request Timeout so long videos can stream
 		// continuously through the loopback proxy (which applies per-read idle timeouts).
-		mediaHC = &http.Client{Transport: tr}
+		mtr := tr.Clone()
+		mtr.DialContext = (&net.Dialer{Timeout: mediaHostTimeout, KeepAlive: 30 * time.Second}).DialContext
+		mtr.TLSHandshakeTimeout = mediaHostTimeout
+		mtr.ResponseHeaderTimeout = mediaHostTimeout
+		mediaHC = &http.Client{Transport: mtr}
 	} else {
 		mediaHC = hc
 	}
@@ -731,7 +740,11 @@ func (c *Client) VideoDetail(ctx context.Context, bvid string) (VideoDetail, err
 	if err := json.Unmarshal(data, &payload); err != nil {
 		return VideoDetail{}, err
 	}
-	detail := VideoDetail{Video: payload.rawVideo.toVideo()}
+	detail := VideoDetail{
+		Video:         payload.rawVideo.toVideo(),
+		UpowerPreview: bool(payload.UpowerPreview),
+		UpowerPlay:    bool(payload.UpowerPlay),
+	}
 	for i, pg := range payload.Pages {
 		idx := pg.Page
 		if idx <= 0 {
@@ -832,6 +845,40 @@ func (c *Client) Related(ctx context.Context, bvid string) ([]Video, error) {
 //     (fnval=1) so guests receive 720P instead of DASH's 480P guest cap, while
 //     advertising 1080P as a login-gated option in AcceptQualities.
 func (c *Client) PlayURL(ctx context.Context, bvid string, cid int64, qn int) (Playback, error) {
+	return c.playURL(ctx, bvid, cid, qn, c.cfg.SDROnly)
+}
+
+// ErrNoHDR is HDRPlayURL's answer for a video, or an account, without 真彩 HDR.
+var ErrNoHDR = errors.New("bili: no HDR stream")
+
+// SDROnly reports whether PlayURL and PGCPlayURL leave HDR out, for a
+// built-in player that shows SDR only.
+func (c *Client) SDROnly() bool { return c.cfg.SDROnly }
+
+// HDRPlayURL resolves the 125 真彩 HDR tier that an SDROnly client's PlayURL
+// leaves out, for a player that shows HDR itself (外部播放): the PGC
+// episode's when epID is set, else bvid's. ErrNoHDR when the video has no
+// HDR track or the account may not have it.
+func (c *Client) HDRPlayURL(ctx context.Context, bvid string, epID, cid int64) (Playback, error) {
+	var (
+		pb  Playback
+		err error
+	)
+	if epID > 0 {
+		pb, err = c.pgcPlayURL(ctx, epID, cid, 125, false)
+	} else {
+		pb, err = c.playURL(ctx, bvid, cid, 125, false)
+	}
+	if err != nil {
+		return Playback{}, err
+	}
+	if pb.DASH == nil || !isHDRQuality(pb.Quality) {
+		return Playback{}, ErrNoHDR
+	}
+	return pb, nil
+}
+
+func (c *Client) playURL(ctx context.Context, bvid string, cid int64, qn int, sdrOnly bool) (Playback, error) {
 	bvid = strings.TrimSpace(bvid)
 	if bvid == "" || cid <= 0 {
 		return Playback{}, errors.New("bili: missing bvid or cid")
@@ -865,10 +912,12 @@ func (c *Client) PlayURL(ctx context.Context, bvid string, cid int64, qn int) (P
 	if err != nil {
 		return Playback{}, err
 	}
-	return c.parsePlayURLPayload(data, bvid, cid, qn, ref, loggedIn)
+	return c.parsePlayURLPayload(data, bvid, cid, qn, ref, loggedIn, sdrOnly)
 }
 
-func (c *Client) parsePlayURLPayload(data json.RawMessage, bvid string, cid int64, qn int, ref string, loggedIn bool) (Playback, error) {
+// parsePlayURLPayload reads a playurl answer; sdrOnly leaves 125 HDR and 126
+// Dolby Vision out of the qualities offered and the tracks picked.
+func (c *Client) parsePlayURLPayload(data json.RawMessage, bvid string, cid int64, qn int, ref string, loggedIn, sdrOnly bool) (Playback, error) {
 
 	type rawDashSegBase struct {
 		Initialization  string `json:"initialization"`
@@ -995,6 +1044,9 @@ func (c *Client) parsePlayURLPayload(data json.RawMessage, bvid string, cid int6
 			continue
 		}
 		seenQN[aq] = true
+		if sdrOnly && isHDRQuality(aq) {
+			continue
+		}
 		label := QualityLabel(aq)
 		if i < len(payload.AcceptDescription) && strings.TrimSpace(payload.AcceptDescription[i]) != "" {
 			label = strings.TrimSpace(payload.AcceptDescription[i])
@@ -1058,6 +1110,9 @@ func (c *Client) parsePlayURLPayload(data json.RawMessage, bvid string, cid int6
 			return out
 		}
 		vTracks := usable(payload.Dash.Video)
+		if sdrOnly {
+			vTracks = dropHDRTracks(vTracks)
+		}
 		aTracks := usable(payload.Dash.Audio)
 		// Windows' muxed fMP4 bridge carries only AAC; AVPlayer plays Dolby and
 		// FLAC in the fMP4 HLS the proxy serves.
@@ -1109,6 +1164,24 @@ func (c *Client) parsePlayURLPayload(data json.RawMessage, bvid string, cid int6
 }
 
 const dashMaxAutoSDRQN = 120 // auto mode caps at 4K SDR (never auto-selects 125 HDR / 126 Dolby Vision / 127 8K)
+
+// isHDRQuality reports whether qn is a PQ/HLG tier: 125 HDR or 126 Dolby Vision.
+func isHDRQuality(qn int) bool { return qn == 125 || qn == 126 }
+
+// dropHDRTracks leaves out the HDR and Dolby Vision tracks for a player that
+// shows SDR only, keeping them when the video has nothing else.
+func dropHDRTracks(tracks []DASHMedia) []DASHMedia {
+	var sdr []DASHMedia
+	for _, t := range tracks {
+		if _, _, isDV := dashCodecKind(t); !isDV && !isHDRQuality(t.ID) {
+			sdr = append(sdr, t)
+		}
+	}
+	if len(sdr) == 0 {
+		return tracks
+	}
+	return sdr
+}
 
 func dashCodecKind(t DASHMedia) (cid int, isHev1 bool, isDV bool) {
 	low := strings.ToLower(strings.TrimSpace(t.Codecs))
@@ -1728,7 +1801,17 @@ type rawVideo struct {
 	Owner      rawAuthor     `json:"owner"`
 	Author     rawAuthor     `json:"author"` // region/feed/rcmd uses "author" instead of "owner"
 	RcmdReason rawRcmdReason `json:"rcmd_reason"`
-	Stat       struct {
+	// Paid or 充电专属 markers: view has all of them, the archive lists
+	// (popular, ranking, related, region) only rights.
+	UpowerExclusive  flexBool `json:"is_upower_exclusive"`
+	UpowerPreview    flexBool `json:"is_upower_preview"`
+	UpowerPlay       flexBool `json:"is_upower_play"`
+	ChargeableSeason flexBool `json:"is_chargeable_season"`
+	Rights           struct {
+		UGCPay flexInt64 `json:"ugc_pay"`
+		ArcPay flexInt64 `json:"arc_pay"`
+	} `json:"rights"`
+	Stat struct {
 		View     flexInt64 `json:"view"`
 		Danmaku  flexInt64 `json:"danmaku"`
 		Reply    flexInt64 `json:"reply"`
@@ -1782,7 +1865,22 @@ func (r rawVideo) toVideo() Video {
 		Desc:       strings.TrimSpace(r.Desc),
 		TName:      strings.TrimSpace(r.TName),
 		RcmdReason: reason,
+		PayBadge:   r.payBadge(),
 	}
+}
+
+// payBadge is bilibili.com's label for a video not everyone may watch in
+// full, "" for a free one.
+func (r rawVideo) payBadge() string {
+	switch {
+	case bool(r.UpowerExclusive):
+		return "充电专属"
+	case bool(r.ChargeableSeason):
+		return "付费合集"
+	case r.Rights.UGCPay > 0 || r.Rights.ArcPay > 0:
+		return "付费"
+	}
+	return ""
 }
 
 type rawReply struct {

@@ -50,12 +50,19 @@ func (a *app) rotationVideo() (rotationTarget, videoPlayer) {
 		return rotationTarget{p, p.epIdx}, p.pl.vp
 	case a.biliPlaying() && a.bili.player != nil:
 		p := a.bili.player
-		if p.pgc != nil {
-			return rotationTarget{p, p.pgcEpIdx}, p.pl.vp
+		vp := p.pl.vp
+		if a.pipOn { // 小窗 plays it: no button over 小窗播放中 (#297)
+			vp = nil
 		}
-		return rotationTarget{p, p.partIdx}, p.pl.vp
+		if p.pgc != nil {
+			return rotationTarget{p, p.pgcEpIdx}, vp
+		}
+		return rotationTarget{p, p.partIdx}, vp
 	case a.biliLivePlaying() && a.bili.live != nil:
 		p := a.bili.live
+		if a.pipOn {
+			return rotationTarget{p, 0}, nil
+		}
 		return rotationTarget{p, 0}, p.pl.vp
 	case a.ytPlaying() && a.yt.player != nil:
 		p := a.yt.player
@@ -128,13 +135,13 @@ func (a *app) rotateVideoButton(c *ui.Context, bottom float32) {
 	}
 	tip := fmt.Sprintf("旋转画面 · %d°（右键设置保持角度）", r.turns*90)
 	b := iconButton(c.Key("rotate-video"), iconRotateVideo, rotationButtonSize-16, onOff(r.turns != 0, vid.accent, white), "旋转画面").
-		Absolute().Right(a.rotationButtonRight()).Bottom(bottom).Tooltip(tip)
+		Absolute().Right(a.rotationButtonRight()).Bottom(bottom).Tooltip(tl(tip))
 	b.Background(ui.RGBA(0, 0, 0, onOff(b.Hovered(), float32(0.68), 0.44)))
 	if b.Clicked() {
 		r.rotate(false)
 	}
 	b.ContextMenu(func(m *ui.Menu) {
-		if m.Item("保持角度").Checked(r.keep).Chosen() {
+		if m.Item(tl("保持角度")).Checked(r.keep).Chosen() {
 			r.keep = !r.keep
 		}
 	})

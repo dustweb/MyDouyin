@@ -5,9 +5,11 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -769,5 +771,101 @@ func TestStreamProxyRenamesHEV1PastTheHeadButNotForExternalPlayers(t *testing.T)
 	defer extRelease()
 	if got := getText(t, ext); got != string(file) {
 		t.Fatal("external player did not get the file's own bytes")
+	}
+}
+
+// failFirstAccept fails its first Accept as Windows' AcceptEx can, with an
+// error net/http does not take for temporary.
+type failFirstAccept struct {
+	net.Listener
+	failed atomic.Bool
+}
+
+func (l *failFirstAccept) Accept() (net.Conn, error) {
+	if !l.failed.Swap(true) {
+		return nil, errors.New("AcceptEx: An operation on a socket could not be performed because the system lacked sufficient buffer space")
+	}
+	return l.Listener.Accept()
+}
+
+// A failed accept must not take the loopback proxy down: every stream of
+// every mode plays through it, and the player would find nothing at its
+// address for as long as the app runs (#193).
+func TestStreamProxyServesAfterAFailedAccept(t *testing.T) {
+	t.Parallel()
+	payload := strings.Repeat("0123456789abcdef", 64)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "clip.mp4", time.Now(), strings.NewReader(payload))
+	}))
+	defer srv.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &streamProxy{routes: make(map[string]*proxyRoute), client: srv.Client()}
+	p.once.Do(func() {
+		p.addr = ln.Addr().String()
+		go p.serve(&failFirstAccept{Listener: ln})
+	})
+	defer ln.Close()
+
+	pu, release, err := p.register(context.Background(), srv.URL+"/clip.mp4", nil, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if got := getText(t, pu); got != payload {
+		t.Fatalf("got %d bytes, want the %d of the stream", len(got), len(payload))
+	}
+}
+
+func TestExposeCoreProxyRemuxesLiveFLVAndPassthroughsVOD(t *testing.T) {
+	t.Parallel()
+	flv := rewriteFLV(readFLVFixture(t, "hevc_aac.flv"), huyaAnnexBHEVC)
+	liveSrv := fastLiveFLV(t, flv)
+
+	// Core live route (vod=false) remuxes HTTP-FLV into an fMP4 #EXTM3U playlist.
+	coreURL, coreRelease, err := ExposeCoreProxy(context.Background(), liveSrv.URL+"/room.flv", StreamOptions{
+		Headers: map[string]string{"Referer": "https://www.huya.com/"},
+	}, false)
+	if err != nil {
+		t.Fatalf("ExposeCoreProxy live: %v", err)
+	}
+	t.Cleanup(coreRelease)
+	playlist := getText(t, coreURL)
+	if !strings.HasPrefix(playlist, "#EXTM3U\n") || !strings.Contains(playlist, `#EXT-X-MAP:URI="flv/init0.mp4"`) {
+		t.Fatalf("ExposeCoreProxy live did not serve fMP4 playlist:\n%s", playlist)
+	}
+
+	// External desktop player route (ExposeProxy) still passes raw FLV bytes untouched.
+	rawSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/x-flv")
+		_, _ = w.Write(flv)
+	}))
+	defer rawSrv.Close()
+	extURL, extRelease, err := ExposeProxy(context.Background(), rawSrv.URL+"/room.flv", StreamOptions{}, false)
+	if err != nil {
+		t.Fatalf("ExposeProxy live: %v", err)
+	}
+	defer extRelease()
+	if got := get(t, extURL); !isFLVHeader(got) {
+		t.Fatalf("ExposeProxy live altered FLV bytes: %x", got[:min(16, len(got))])
+	}
+
+	// Core VOD route (vod=true) delegates to ExposeProxy passthrough without renaming hev1.
+	file := append([]byte(nil), testStsd("hev1", "dvhe")...)
+	vodSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(file))
+	}))
+	defer vodSrv.Close()
+	vodURL, vodRelease, err := ExposeCoreProxy(context.Background(), vodSrv.URL+"/vod.mp4", StreamOptions{}, true)
+	if err != nil {
+		t.Fatalf("ExposeCoreProxy vod: %v", err)
+	}
+	defer vodRelease()
+	if got := get(t, vodURL); !bytes.Equal(got, file) {
+		t.Fatal("ExposeCoreProxy vod did not preserve passthrough bytes")
 	}
 }

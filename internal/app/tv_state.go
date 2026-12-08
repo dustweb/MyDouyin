@@ -16,7 +16,6 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -196,8 +195,6 @@ type tvApp struct {
 	diagDismissed bool
 	pendingOpen   *tvOpenReq
 
-	extPlayers      []tvbox.ExternalPlayer
-	extDetected     bool
 	extProxyRelease func()
 
 	// DLNA 投屏: renderers found on the LAN, kept across players.
@@ -305,7 +302,14 @@ type tvApp struct {
 	// tvLongPressDelay searches its title, as TVBox on Android does.
 	posterPress tvLongPress
 
-	playerPicking bool // the 选择程序 dialog is open
+	configCardGen int // cancels stale config-center detail callbacks (#200)
+
+	// Download link and file chooser state on the Android engine settings card.
+	compFilePicking     bool
+	compDownloadOpen    bool
+	compDownloadLoading bool
+	compDownloadURL     string
+	compDownloadErr     string
 
 	// 安卓源引擎（T3 单机）: the cached engine status, the action in flight and
 	// its verdict, and the 配置路径 drafts that mirror the saved paths until edited.
@@ -566,16 +570,17 @@ func (a *app) tvEnsureActiveLoaded() {
 	if t.svc == nil {
 		return
 	}
-	if !t.extDetected {
-		t.extDetected = true
-		go func() {
-			ps := tvbox.DetectExternalPlayers(t.state.CustomPlayerPath)
-			a.post(func() {
-				if a.tv == t && len(t.extPlayers) == 0 {
-					t.extPlayers = ps
-				}
-			})
-		}()
+	// MyTV kept a 外部播放器 of its own before 设置 → 通用 held the one
+	// choice (#319): one chosen there carries over once, unless 设置 has one.
+	if t.state.ExternalPlayerID != "" || t.state.CustomPlayerPath != "" {
+		if a.ext.id == "" {
+			a.ext.id = t.state.ExternalPlayerID
+			if p := t.state.CustomPlayerPath; p != "" {
+				a.ext.path, a.ext.scanned = p, false
+			}
+		}
+		t.state.ExternalPlayerID, t.state.CustomPlayerPath = "", ""
+		t.saveState()
 	}
 	if t.loaded == nil && !t.configLoading && t.configErr == "" {
 		if sub, ok := t.initialSub(); ok {
@@ -1839,7 +1844,7 @@ func (a *app) tvCompanionDone(t *tvApp, st tvbox.CompanionStatus, ok bool, msg s
 func (a *app) tvRefreshCompanion() {
 	t := a.ensureTV()
 	cs := t.companion()
-	if cs == nil {
+	if cs == nil || t.compInstallBusy {
 		return
 	}
 	st := cs.ConfigureCompanion(t.state.CompanionDir, t.state.CompanionJavaPath, t.state.CompanionURL)
@@ -1852,7 +1857,7 @@ func (a *app) tvRefreshCompanion() {
 func (a *app) tvCompanionRun(run func(cs tvbox.CompanionService) (tvbox.CompanionStatus, error), okMsg, failMsg string, reload bool) {
 	t := a.ensureTV()
 	cs := t.companion()
-	if cs == nil || t.compBusy {
+	if cs == nil || t.compBusy || t.compInstallBusy {
 		return
 	}
 	t.compBusy, t.compMsg = true, ""
@@ -2186,7 +2191,7 @@ func (a *app) tvOpenNetdiskLogin(want string, from *tvPlayer) {
 				a.toast = "没找到登录入口，已打开「" + site.Name + "」"
 				return
 			}
-			a.tvRunSpiderAction(site, card)
+			a.tvOpenVodAt(site.Key, card, -1, "", 0)
 		})
 	}()
 }
@@ -2222,27 +2227,21 @@ func tvLoginCard(items []tvbox.Vod) (tvbox.Vod, bool) {
 	return tvbox.Vod{}, false
 }
 
-// tvRunSpiderAction executes a config/login card in-place without opening a
-// video player, letting the companion's /ui/events bridge display QR dialogs.
+// tvRunSpiderAction runs an action card's spider action() in place without
+// opening a video player, letting the companion's /ui/events bridge display
+// QR dialogs.
 func (a *app) tvRunSpiderAction(site tvbox.Site, v tvbox.Vod) {
 	t := a.ensureTV()
 	a.tvStartCompanionUI()
 	uis := t.companionUI()
-	svc := t.svc
-	if svc == nil {
+	if uis == nil {
 		return
 	}
 	a.toast = "正在打开「" + tvFirst(v.Title, "网盘配置") + "」…"
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		var msg string
-		var err error
-		if v.Action != "" && uis != nil {
-			msg, err = uis.SpiderAction(ctx, site, v.Action)
-		} else {
-			_, err = svc.Detail(ctx, site, v.ID)
-		}
+		msg, err := uis.SpiderAction(ctx, site, v.Action)
 		a.post(func() {
 			if a.tv != t {
 				return
@@ -2271,7 +2270,7 @@ func (a *app) tvResetCompanion() {
 func (a *app) tvSaveCompanionConfig(dir, javaPath, extURL string) {
 	t := a.ensureTV()
 	cs := t.companion()
-	if cs == nil || t.store == nil {
+	if cs == nil || t.store == nil || t.compInstallBusy {
 		return
 	}
 	st, err := t.store.SetCompanionConfig(dir, javaPath, extURL)
@@ -2286,6 +2285,55 @@ func (a *app) tvSaveCompanionConfig(dir, javaPath, extURL string) {
 	a.tvCompanionDone(t, cst, cst.Err == "", tvFirst(cst.Err, "已保存引擎配置"), true)
 }
 
+func (a *app) tvLoadCompanionDownload(t *tvApp) {
+	cs := t.companion()
+	if cs == nil || t.compDownloadLoading {
+		return
+	}
+	t.compDownloadLoading, t.compDownloadErr = true, ""
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), tvRequestTimeout)
+		defer cancel()
+		u, err := cs.CompanionDownloadURL(ctx)
+		a.post(func() {
+			if a.tv != t {
+				return
+			}
+			t.compDownloadLoading = false
+			if err != nil {
+				t.compDownloadErr = tvErrorText(err)
+				return
+			}
+			t.compDownloadURL = u
+		})
+	}()
+}
+
+func (a *app) tvPickCompanionPackage() {
+	t := a.ensureTV()
+	if t.compFilePicking || t.compInstallBusy || t.compBusy {
+		return
+	}
+	t.compFilePicking = true
+	opts := mygo.OpenDialogOptions{Parent: a.win, Title: tl("选择安卓源引擎安装包"), Filters: []mygo.FileFilter{{Name: "引擎 ZIP 安装包", Extensions: []string{"zip"}}}}
+	go func() {
+		paths, err := mygo.Dialog.Open(opts)
+		a.post(func() {
+			if a.tv != t {
+				return
+			}
+			t.compFilePicking = false
+			if err != nil {
+				a.toast = "无法选择引擎安装包：" + tvErrorText(err)
+				return
+			}
+			if len(paths) > 0 {
+				a.tvInstallCompanion(paths[0])
+			}
+		})
+	}()
+}
+
 // tvInstallCompanion installs an engine package from a local .zip, an HTTP(S)
 // .zip URL, or, when source is empty, the official package for this platform,
 // showing progress on the install button.
@@ -2293,12 +2341,14 @@ func (a *app) tvInstallCompanion(source string) {
 	t := a.ensureTV()
 	cs := t.companion()
 	source = strings.TrimSpace(source)
-	if cs == nil || t.compInstallBusy {
+	if cs == nil || t.compInstallBusy || t.compFilePicking || t.compBusy {
 		return
 	}
 	wasInstalled := compReady(cs.CompanionStatus())
 	t.compDialogs, t.compHint = nil, ""
-	verb := onOff(source == "" || strings.HasPrefix(source, "http://") || strings.HasPrefix(source, "https://"), "下载中", "导入中")
+	lower := strings.ToLower(source)
+	online := source == "" || strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+	verb := onOff(online, "下载中", "导入中")
 	t.compInstallBusy, t.compInstallProg, t.compMsg = true, verb+"…", ""
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), tvCompanionInstallTimeout)
@@ -2338,7 +2388,11 @@ func (a *app) tvInstallCompanion(source string) {
 			}
 			t.compInstallBusy, t.compInstallProg = false, ""
 			if err != nil {
-				a.tvCompanionDone(t, cs.CompanionStatus(), false, "安装失败："+tvErrorText(err), false)
+				msg := "安装失败：" + tvErrorText(err)
+				if online && errors.Is(err, context.DeadlineExceeded) {
+					msg = "安装超时。可打开「下载链接」，用浏览器下载后再从文件安装"
+				}
+				a.tvCompanionDone(t, cs.CompanionStatus(), false, msg, false)
 				return
 			}
 			t.compPkgDraft = ""
@@ -2432,68 +2486,11 @@ func (t *tvApp) liveChannels() []tvbox.LiveChannel {
 
 // --- External players ---
 
-// tvExternalPlayer is the player handoff uses: the one chosen in 我的, else the
-// first found on this machine.
-func (t *tvApp) tvExternalPlayer() (tvbox.ExternalPlayer, bool) {
-	for _, p := range t.extPlayers {
-		if p.ID == t.state.ExternalPlayerID {
-			return p, true
-		}
-	}
-	if len(t.extPlayers) > 0 {
-		return t.extPlayers[0], true
-	}
-	return tvbox.ExternalPlayer{}, false
-}
-
-func (a *app) tvSetExternalPlayer(id string) {
-	t := a.ensureTV()
-	t.state.ExternalPlayerID = id
-	t.saveState()
-}
-
 func (a *app) tvToggleDefaultExternal() {
 	t := a.ensureTV()
 	t.state.DefaultExternalPlayer = !t.state.DefaultExternalPlayer
 	t.saveState()
 	a.toast = onOff(t.state.DefaultExternalPlayer, "点播影片会直接用外部播放器打开，直播仍用内置播放器", "已改回内置播放器播放")
-}
-
-// tvPickExternalPlayer lets the user point at a player installed where
-// detection does not look, as a portable mpv, and makes it the one used.
-func (a *app) tvPickExternalPlayer() {
-	t := a.ensureTV()
-	if t.playerPicking {
-		return
-	}
-	t.playerPicking = true
-	opts := mygo.OpenDialogOptions{Parent: a.win, Title: "选择外部播放器"}
-	if runtime.GOOS == "windows" {
-		opts.Filters = []mygo.FileFilter{{Name: "播放器程序", Extensions: []string{"exe"}}}
-	} else if runtime.GOOS == "darwin" {
-		opts.Filters = []mygo.FileFilter{{Name: "应用程序", Extensions: []string{"app"}}}
-	}
-	go func() {
-		paths, err := mygo.Dialog.Open(opts)
-		a.post(func() {
-			t.playerPicking = false
-			if err != nil || len(paths) == 0 || a.tv != t {
-				return
-			}
-			a.tvUseCustomPlayer(paths[0])
-		})
-	}()
-}
-
-// tvUseCustomPlayer saves path as the external player and selects it.
-func (a *app) tvUseCustomPlayer(path string) {
-	t := a.ensureTV()
-	t.state.CustomPlayerPath, t.state.ExternalPlayerID = path, tvbox.CustomPlayerID
-	t.saveState()
-	t.extPlayers = tvbox.DetectExternalPlayers(path)
-	if p, ok := t.tvExternalPlayer(); ok && p.ID == tvbox.CustomPlayerID {
-		a.toast = "「外部播放」会用 " + p.Name + " 打开"
-	}
 }
 
 // tvErrorText is a calm Chinese message for the client's known errors.

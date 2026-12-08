@@ -8,6 +8,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -55,15 +56,21 @@ type StreamOptions struct {
 	DASH       *DASHSource // optional split-track DASH stream bridged to HLS
 	SABR       *SABRSource // optional YouTube SABR stream bridged to HLS
 	FilterAds  bool        // strip short inserted HLS ad bursts on VOD playlists
-	// SplitAudio plays a VOD HLS stream's sound apart from its picture,
-	// where splitAudioSupported, so that a change of speed does not stall
-	// the picture (#26).
+	// SplitAudio plays a VOD HLS or DASH stream's sound apart from its
+	// picture, where splitAudioSupported, so that a change of speed does not
+	// stall the picture (#26) and keeps the sound's pitch (#223).
 	SplitAudio bool
-	// SplitMP4Audio opts Windows Douyin VOD into separate audio playback
-	// for small, recognized progressive AAC MP4s (#33).
+	// SplitMP4Audio opts a Windows VOD into separate audio playback for
+	// recognized progressive AAC MP4s (#33), encrypted (CENC) ones too (#223).
 	SplitMP4Audio bool
 	// SourceReader uses the Windows file decoder for a VOD that Media Engine rejects.
 	SourceReader bool
+	// FastRates plays a split DASH VOD on macOS above 2×, every picture,
+	// from its two tracks joined in a composition (#284). AVFoundation reads
+	// each track whole before that plays, seconds or minutes for a long video
+	// (#303), so without it the stream starts at once as HLS, which AVPlayer
+	// plays no faster than 2×.
+	FastRates bool
 
 	// Loudness is what the service says of the stream's loudness; with
 	// LoudnessNorm the player levels the stream toward LoudnessTargetLUFS.
@@ -93,7 +100,8 @@ const (
 )
 
 type proxyRoute struct {
-	addr          string // host:port the route's player reaches the proxy at
+	addr          string       // host:port the route's player reaches the proxy at
+	requests      atomic.Int32 // the route's requests the proxy got, as logMFPlaybackFailure tells
 	source        string
 	sourceHost    string
 	sourcePrivate bool
@@ -154,7 +162,17 @@ func (r *proxyRoute) logMFPlaybackFailure(message string) {
 	// Once a failure, so always: the app's log, which 复制诊断信息 brings,
 	// has it without MYDOUYIN_VIDEO_DIAG (#52).
 	log.Print(line)
+	if strings.Contains(message, "0xc00d0035") {
+		// NS_E_SERVER_NOT_FOUND on every video of a machine (#193, #258): did
+		// Media Foundation reach the proxy at all, and what proxy would its
+		// network source go through, as the system's settings say. Once a run.
+		serverNotFoundOnce.Do(func() {
+			log.Printf("MF server not found: the stream's proxy got %d requests; system proxy: %s", r.requests.Load(), systemProxyShape())
+		})
+	}
 }
+
+var serverNotFoundOnce sync.Once
 
 func (r *proxyRoute) takeHeadRest() io.ReadCloser {
 	r.mu.Lock()
@@ -181,6 +199,21 @@ type streamProxy struct {
 	routes map[string]*proxyRoute
 }
 
+func mediaCipherSuites() []uint16 {
+	base := tls.CipherSuites()
+	out := make([]uint16, 0, len(base)+2)
+	for _, cs := range base {
+		out = append(out, cs.ID)
+	}
+	// Legacy CDN edges such as Douyu's *.edgesrv.com:8443 negotiate only
+	// TLS 1.2 RSA-key-exchange AEAD GCM suites disabled by Go 1.22+ defaults.
+	out = append(out,
+		tls.TLS_RSA_WITH_AES_128_GCM_SHA256,
+		tls.TLS_RSA_WITH_AES_256_GCM_SHA384,
+	)
+	return out
+}
+
 var localProxy = &streamProxy{
 	routes: make(map[string]*proxyRoute),
 	client: &http.Client{
@@ -192,6 +225,9 @@ var localProxy = &streamProxy{
 				Timeout:   15 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
+			TLSClientConfig: &tls.Config{
+				CipherSuites: mediaCipherSuites(),
+			},
 			ResponseHeaderTimeout: 20 * time.Second,
 			MaxIdleConns:          32,
 			MaxIdleConnsPerHost:   16,
@@ -324,10 +360,42 @@ func (p *streamProxy) ensureStarted() error {
 			return
 		}
 		p.addr = ln.Addr().String()
-		srv := &http.Server{Handler: p}
-		go func() { _ = srv.Serve(ln) }()
+		go p.serve(ln)
 	})
 	return p.err
+}
+
+func (p *streamProxy) serve(ln net.Listener) {
+	srv := &http.Server{Handler: p, ConnState: func(c net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			VideoDiagf("proxy conn from %s", c.RemoteAddr())
+		}
+	}}
+	_ = srv.Serve(keepAccepting{ln})
+}
+
+// keepAccepting keeps a listener accepting past a failed accept. net/http's
+// Serve returns at an accept error it does not take for temporary, which on
+// Windows is any AcceptEx error but a connection reset: the proxy's address
+// then refuses every player for as long as the app runs, and every stream of
+// every mode fails (#193).
+type keepAccepting struct{ net.Listener }
+
+func (l keepAccepting) Accept() (net.Conn, error) {
+	var wait time.Duration
+	last := ""
+	for {
+		c, err := l.Listener.Accept()
+		if err == nil || errors.Is(err, net.ErrClosed) {
+			return c, err
+		}
+		if msg := err.Error(); msg != last {
+			log.Printf("media: loopback proxy accept: %v", err)
+			last = msg
+		}
+		wait = min(max(2*wait, 5*time.Millisecond), time.Second)
+		time.Sleep(wait)
+	}
 }
 
 func newRouteToken() (string, error) {
@@ -408,14 +476,58 @@ func singleLineHTTPURL(s string) string {
 	return s
 }
 
+// errNotMuxable is why the DASH or SABR bridge cannot serve its tracks as one
+// fMP4 stream: a codec the muxer does not carry.
+var errNotMuxable = errors.New("media: tracks cannot be muxed into one stream")
+
 // ExposeProxy exposes an HTTP(S) media stream through the local loopback proxy
 // so external players (IINA, mpv, PotPlayer, VLC) can play header-protected
 // streams without needing player-specific header CLI flags. The stream's
 // bytes go through as they are: only its headers are added and Range passed
 // on. Call release when the route is no longer needed.
+//
+// Split DASH and SABR tracks reach the player as one stream with both in
+// where the codecs allow: libavformat (mpv, IINA, mpv.net, MPC-HC) decodes
+// next to nothing of split HLS renditions from a start mid-way, as --start
+// asks (TestExposeProxyDASHPlaysWithBothTracksInFFmpeg).
 func ExposeProxy(ctx context.Context, source string, opts StreamOptions, vod bool) (string, func(), error) {
 	opts.passthrough = true
+	if muxed, ok := muxedForExternal(opts); ok {
+		u, release, err := localProxy.registerOptions(ctx, source, muxed, vod)
+		if !errors.Is(err, errNotMuxable) {
+			return u, release, err
+		}
+	}
 	return localProxy.registerOptions(ctx, source, opts, vod)
+}
+
+// ExposeCoreProxy exposes an HTTP(S) media stream for core API clients such as
+// Android TV Media3. VOD streams delegate to ExposeProxy passthrough, while
+// live streams keep native HTTP-FLV and endless MPEG-TS to HLS remuxing active.
+func ExposeCoreProxy(ctx context.Context, source string, opts StreamOptions, vod bool) (string, func(), error) {
+	if vod {
+		return ExposeProxy(ctx, source, opts, true)
+	}
+	opts.passthrough = false
+	return localProxy.registerOptions(ctx, source, opts, false)
+}
+
+// muxedForExternal is opts with its DASH or SABR tracks muxed into one fMP4
+// stream; false when opts has neither or a live SABR, which muxes not.
+func muxedForExternal(opts StreamOptions) (StreamOptions, bool) {
+	switch {
+	case opts.DASH != nil:
+		d := *opts.DASH
+		d.ForceMuxedFMP4 = true
+		opts.DASH = &d
+	case opts.SABR != nil && !opts.SABR.Live:
+		s := *opts.SABR
+		s.ForceMuxedFMP4, s.ForceMPEGTS = true, false
+		opts.SABR = &s
+	default:
+		return opts, false
+	}
+	return opts, true
 }
 
 // ExposeLANProxy works like ExposeProxy but binds a LAN-reachable listener and
@@ -523,7 +635,7 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 
 		segmentAudio: opts.onSegmentAudio,
 	}
-	if opts.SplitAudio && vod && splitAudioSupported && !opts.passthrough && len(opts.DecryptKey) == 0 {
+	if opts.SplitAudio && vod && splitAudioSupported && !opts.passthrough && len(opts.DecryptKey) == 0 && opts.DASH == nil && opts.SABR == nil {
 		route.split = &hlsSplit{ctx: routeCtx}
 	}
 
@@ -599,6 +711,19 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 		route.plan = plan
 		if ext == ".m3u8" || ext == "" {
 			ext = ".mp4"
+		}
+		if opts.SplitMP4Audio && splitAudioSupported && vod && !opts.SourceReader && !plan.fragmented {
+			// The head newCENCPlan read holds the moov: decrypting it takes
+			// no request.
+			if n := int64(len(plan.lookupCachedPrefix(0, mp4SplitMaxHead))); n > 0 {
+				if body, err := plan.openRange(probeCtx, 0, n-1); err == nil {
+					head, err := io.ReadAll(body)
+					body.Close()
+					if err == nil && int64(len(head)) == n {
+						route.mp4 = newMP4Split(route, head, plan.totalSize, plan.openRange)
+					}
+				}
+			}
 		}
 	} else {
 		// Preflight check: verify the stream is reachable before starting the native
@@ -825,8 +950,8 @@ func (p *streamProxy) registerAt(ctx context.Context, host, source string, opts 
 				route.dropHeadRest()
 				route.headData, route.headTotal = nil, 0
 			}
-			if tryMP4Split && route.mkvPlan == nil {
-				route.mp4 = newMP4Split(route)
+			if tryMP4Split && route.mkvPlan == nil && route.headRanges {
+				route.mp4 = newMP4Split(route, route.headData, route.headTotal, route.openMP4Range)
 			}
 			VideoDiagf("proxy preflight HTTP %d head=%d total=%d headRest=%v", resp.StatusCode, len(route.headData), route.headTotal, route.headRest != nil)
 		} else {
@@ -886,6 +1011,7 @@ func (p *streamProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	route.requests.Add(1)
 	if route.dash != nil {
 		reqCtx, cancel := context.WithCancel(r.Context())
 		defer cancel()

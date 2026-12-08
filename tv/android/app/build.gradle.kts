@@ -17,7 +17,7 @@ val keystore = Properties().apply {
 // AndroidX/Media3/Coil releases that still support API 22. The default build is unchanged.
 val api22 = providers.gradleProperty("api22").map(String::toBoolean).getOrElse(false)
 val mobileRevision = providers.gradleProperty("mobileRevision").map(String::toInt).getOrElse(1)
-require(mobileRevision in 1..9999) { "mobileRevision must be between 1 and 9999" }
+require(mobileRevision in 1..1_000_000_000) { "Invalid mobile revision" }
 if (api22) {
     layout.buildDirectory.set(layout.projectDirectory.dir("build/api22"))
 }
@@ -40,7 +40,8 @@ android {
             .find(rootProject.file("../../mygo.json").readText())
             ?: error("no version in mygo.json")
         val (major, minor, patch) = desktop.destructured
-        versionCode = (major.toInt() * 10000 + minor.toInt() * 100 + patch.toInt()) * 10000 + mobileRevision
+        // CI run numbers are monotonic even when upstream crosses a minor-version boundary.
+        versionCode = 10_000_000 + mobileRevision
         versionName = "$major.$minor.$patch-mobile.$mobileRevision" + if (api22) "-api22" else ""
     }
 
@@ -49,7 +50,7 @@ android {
             isEnable = true
             reset()
             include("arm64-v8a")
-            // Mobile fork targets modern ARM64 Android phones.
+            // Mobile fork targets ARM64 phones.
             isUniversalApk = false
         }
     }

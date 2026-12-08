@@ -8,6 +8,9 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,11 +41,12 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -56,16 +60,25 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.drawText
@@ -120,8 +133,15 @@ internal fun fittedVideoSize(maxWidth: Dp, maxHeight: Dp, videoAspect: Float): D
 @Composable
 fun PlayerSurface(pb: PlaybackController, modifier: Modifier = Modifier) {
     val player = pb.player
-    AndroidView(factory = { SurfaceView(it) }, modifier = modifier, update = { view -> player?.setVideoSurfaceView(view) })
-    DisposableEffect(player) { onDispose { runCatching { player?.clearVideoSurface() } } }
+    AndroidView(
+        factory = { SurfaceView(it) },
+        modifier = modifier,
+        // The short feed moves the stage when a video's orientation differs from the last one's, which makes a
+        // new SurfaceView and attaches it before this one is released: clearing whatever surface the player holds
+        // dropped the new one and left the video black with sound (#265). Clear only this view's.
+        onRelease = { view -> runCatching { player?.clearVideoSurfaceView(view) } },
+        update = { view -> player?.setVideoSurfaceView(view) },
+    )
 }
 
 /** Canvas danmaku in the top [TvSettings.danmakuArea] of the video; only draw invalidates per frame. */
@@ -238,6 +258,8 @@ fun LongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
     val session = pb.session
     val root = remember { FocusRequester() }
     val phase = state.phase
+    // Where a pointer holds the seek bar, which keeps the chrome up until it lets go (#365).
+    var pointerSeekMs by remember { mutableStateOf<Long?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black).focusRequester(root).focusable().playerPointerInput(vm)) {
         PlayerSurface(pb, Modifier.align(Alignment.Center).size(fittedVideoSize(maxWidth, maxHeight, pb.videoAspect)))
         DanmakuLayer(pb, vm.settings, state.live, Modifier.align(Alignment.TopCenter).padding(top = TvDims.overscanV))
@@ -247,9 +269,9 @@ fun LongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
         } else {
             if (pb.buffering) Text("缓冲中…", color = TvColors.textDim, modifier = Modifier.align(Alignment.Center))
             pb.error?.let { Text(it, color = TvColors.danger, modifier = Modifier.align(Alignment.Center).padding(top = 60.dp)) }
-            val chrome = rememberChromeVisible(vm, pinned = phase != LongPhase.Playing || !pb.isPlaying)
+            val chrome = rememberChromeVisible(vm, pinned = phase != LongPhase.Playing || !pb.isPlaying || pointerSeekMs != null)
             AnimatedVisibility(chrome && phase !is LongPhase.ChannelList && phase != LongPhase.BottomDrawer, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
-                PlayerChrome(vm, session, state)
+                PlayerChrome(vm, session, state, pointerSeekMs) { pointerSeekMs = it }
             }
             when (phase) {
                 LongPhase.BottomDrawer -> BottomDrawer(vm, session, Modifier.align(Alignment.BottomCenter))
@@ -293,7 +315,11 @@ private fun TouchLongPlayer(vm: AppViewModel, state: RemoteState.LongPlayer) {
         SubtitleLayer(pb, vm.settings, Modifier.align(Alignment.BottomCenter).safeDrawingPadding()
             .padding(bottom = if (showPanel) 180.dp else if (chrome) 132.dp else 16.dp, start = 16.dp, end = 16.dp))
         if (!showPanel && vm.remote is RemoteState.LongPlayer && !lock.locked) {
-            Box(Modifier.matchParentSize().pointerInput(pb) {
+            // On live, a swipe up or down changes channel as ↑↓ do (#352).
+            val swipe = if (state.live) Modifier.verticalSwipeSteps(session?.sessionId) { step ->
+                vm.onKey(KeyInput(if (step > 0) RemoteKey.DOWN else RemoteKey.UP))
+            } else Modifier
+            Box(Modifier.matchParentSize().then(swipe).pointerInput(pb) {
                 detectTapGestures(onTap = { chrome = !chrome }, onDoubleTap = { pb.togglePlayPause() })
             })
         }
@@ -337,10 +363,11 @@ private fun TouchLongControls(vm: AppViewModel, s: PlaySession, modifier: Modifi
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             item { PillButton(if (pb.isPlaying) "暂停" else "播放", pb::togglePlayPause, Modifier.heightIn(min = 48.dp)) }
             if (s.isLive && vm.liveList != null) {
-                item { PillButton("频道列表", { vm.onKey(KeyInput(RemoteKey.UP)) }, Modifier.heightIn(min = 48.dp)) }
+                item { PillButton("频道列表", { vm.onKey(KeyInput(RemoteKey.LEFT)) }, Modifier.heightIn(min = 48.dp)) }
             }
             items(drawerTabs(s)) { tab ->
                 val text = when (tab) {
+                    DrawerTab.ROUTES -> s.routes.firstOrNull { it.active }?.let { "线路 ${it.name}" } ?: tab.label
                     DrawerTab.QUALITY -> s.qualities.firstOrNull { it.active }?.let { "画质 ${it.label}" } ?: tab.label
                     DrawerTab.SPEED -> "倍速 ${speedText(pb.speed)}"
                     else -> tab.label
@@ -352,7 +379,7 @@ private fun TouchLongControls(vm: AppViewModel, s: PlaySession, modifier: Modifi
 }
 
 @Composable
-private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.LongPlayer) {
+private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.LongPlayer, pointerSeekMs: Long?, onPointerSeek: (Long?) -> Unit) {
     val pb = vm.playback
     val pos = rememberPlaybackPosition(pb, s.sessionId)
     val dur = pb.durationMs()
@@ -373,7 +400,7 @@ private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.Lo
             if (s.isLive) {
                 Text("● 直播中", color = TvColors.danger, style = MaterialTheme.typography.titleSmall)
             } else {
-                val shown = if (preview != null) (pos + preview * 1000L).coerceIn(0, dur.coerceAtLeast(0)) else pos
+                val shown = pointerSeekMs ?: if (preview != null) (pos + preview * 1000L).coerceIn(0, dur.coerceAtLeast(0)) else pos
                 if (preview != null) {
                     Text(
                         "${if (preview >= 0) "+" else ""}${preview}s → ${formatTime(shown / 1000)}",
@@ -381,8 +408,19 @@ private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.Lo
                         color = LocalAccent.current,
                     )
                 }
-                Box(Modifier.fillMaxWidth().padding(vertical = 10.dp).height(4.dp).background(Color(0x44FFFFFF), RoundedCornerShape(2.dp))) {
-                    Box(Modifier.fillMaxWidth((shown.toFloat() / dur.coerceAtLeast(1)).coerceIn(0f, 1f)).height(4.dp).background(LocalAccent.current, RoundedCornerShape(2.dp)))
+                // An air mouse can press or drag anywhere on the bar, its 32 dp a wide target for a
+                // shaky pointer; it thickens and shows its thumb while the pointer is on it (#365).
+                val hover = remember { MutableInteractionSource() }
+                val lit = hover.collectIsHoveredAsState().value || pointerSeekMs != null
+                val accent = LocalAccent.current
+                val fraction = (shown.toFloat() / dur.coerceAtLeast(1)).coerceIn(0f, 1f)
+                Canvas(Modifier.fillMaxWidth().height(32.dp).hoverable(hover).seekBarInput(dur, 0.dp, onPointerSeek, pb::seekTo)) {
+                    val thick = (if (lit) 6.dp else 4.dp).toPx()
+                    val top = center.y - thick / 2
+                    val corner = CornerRadius(thick / 2)
+                    drawRoundRect(Color(0x44FFFFFF), Offset(0f, top), Size(size.width, thick), corner)
+                    drawRoundRect(accent, Offset(0f, top), Size(size.width * fraction, thick), corner)
+                    if (lit) drawCircle(accent, 8.dp.toPx(), Offset(size.width * fraction, center.y))
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("${formatTime(shown / 1000)} / ${formatTime(dur / 1000)}", style = MaterialTheme.typography.labelLarge, color = Color.White)
@@ -392,9 +430,9 @@ private fun PlayerChrome(vm: AppViewModel, s: PlaySession, state: RemoteState.Lo
             }
             Row(Modifier.padding(top = 10.dp), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
                 if (s.isLive) {
-                    KeyHint("OK / ↑", "频道列表") { vm.onKey(KeyInput(RemoteKey.UP)) }
-                    KeyHint("CH±", "换台")
-                    KeyHint("↓ / 菜单", "播放设置") { vm.onKey(KeyInput(RemoteKey.MENU)) }
+                    if ((vm.liveList?.flat?.size ?: 0) > 1) KeyHint("↑ ↓", "换台")
+                    KeyHint("OK / ← →", "频道列表") { vm.onKey(KeyInput(RemoteKey.LEFT)) }
+                    KeyHint("长按 OK / 菜单", "播放设置") { vm.onKey(KeyInput(RemoteKey.MENU)) }
                 } else {
                     KeyHint("← →", "快退快进 · 按住加速")
                     KeyHint("OK", if (pb.isPlaying) "暂停" else "继续播放") { vm.onKey(KeyInput(RemoteKey.PLAY_PAUSE)) }
@@ -482,8 +520,11 @@ private fun BottomDrawer(vm: AppViewModel, s: PlaySession, modifier: Modifier, i
                         item { PillButton("投币", { vm.interact(InteractAction.COIN) }) }
                         item { PillButton("一键三连", { vm.interact(InteractAction.TRIPLE) }) }
                     }
-                    if (s.actions.canCollect) item { PillButton("收藏", { vm.interact(InteractAction.COLLECT) }, leading = "★") }
-                    if (s.actions.canFollow) item { PillButton("关注 ${s.author}", { vm.interact(InteractAction.FOLLOW) }) }
+                    if (s.actions.canCollect) item { PillButton(if (s.actions.collected) "已收藏" else "收藏", { vm.interact(InteractAction.COLLECT) }, selected = s.actions.collected, leading = "★") }
+                    if (s.actions.canFollow) {
+                        val followLabel = listOf(if (s.actions.followed) "已关注" else "关注", s.author).filter { it.isNotEmpty() }.joinToString(" ")
+                        item { PillButton(followLabel, { vm.interact(InteractAction.FOLLOW) }, selected = s.actions.followed) }
+                    }
                 }
             }
         }
@@ -518,11 +559,14 @@ private fun ChannelList(vm: AppViewModel, modifier: Modifier) {
         }
         val offset = live.groups.take(group).sumOf { it.second.size }
         val channels = live.groups.getOrNull(group)?.second.orEmpty()
-        LazyColumn(Modifier.width(240.dp).then(if (isTv) Modifier.focusRestorer() else Modifier), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        // Opens at the channel playing, which takes focus: one scrolled out of view could not (#222).
+        val list = rememberLazyListState(initialFirstVisibleItemIndex = (live.index - offset).coerceIn(0, (channels.size - 1).coerceAtLeast(0)))
+        LazyColumn(Modifier.width(240.dp).then(if (isTv) Modifier.focusRestorer() else Modifier), state = list, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             itemsIndexed(channels) { i, ch ->
                 val flat = offset + i
+                val label = if (ch.source == Mode.LIVE && ch.author.isNotEmpty() && ch.author != ch.title) "${ch.author} · ${ch.title}" else ch.title
                 PillButton(
-                    "${flat + 1}  ${ch.title}",
+                    "${flat + 1}  $label",
                     { vm.playLiveChannel(flat); vm.intent(UiIntent.PickedFromList) },
                     Modifier.fillMaxWidth().let { if (isTv && flat == live.index) it.focusRequester(first) else it },
                     selected = flat == live.index,
@@ -805,18 +849,37 @@ private fun ShortInfo(s: PlaySession?, fallbackAuthor: String, fallbackTitle: St
 private fun SideDrawer(vm: AppViewModel, s: PlaySession) {
     val isTv = LocalIsTv.current
     val first = remember { FocusRequester() }
+    val panel = remember { FocusRequester() }
     val listModifier = if (isTv) Modifier.focusRestorer(first) else Modifier
-    Column(Modifier.fillMaxSize().background(Color(0xE6101014), RoundedCornerShape(16.dp)).padding(16.dp)) {
+    val focusManager = LocalFocusManager.current
+    // ← walks left through the episode grid; only with nothing left of the focus does it close the drawer (#222).
+    // A held ← stops at the edge instead of closing.
+    // While comments load, fail or are empty there is nothing to focus: the panel takes focus itself, else every
+    // key but Back went nowhere (#267).
+    val leftEdgeCloses = if (isTv) {
+        Modifier.onKeyEvent { e ->
+            if (e.key != Key.DirectionLeft || e.type != KeyEventType.KeyDown) return@onKeyEvent false
+            if (!focusManager.moveFocus(FocusDirection.Left) && e.nativeKeyEvent.repeatCount == 0) vm.intent(UiIntent.LeftDrawerEdge)
+            true
+        }.focusRequester(panel).focusable()
+    } else {
+        Modifier
+    }
+    Column(Modifier.fillMaxSize().background(Color(0xE6101014), RoundedCornerShape(16.dp)).padding(16.dp).then(leftEdgeCloses)) {
         when {
             s.episodes.size > 1 -> {
                 Text("选集 · 共 ${s.episodes.size} 集", style = MaterialTheme.typography.titleMedium, color = TvColors.text, modifier = Modifier.padding(bottom = 10.dp))
+                // The grid opens at the episode playing and focuses it: a cell scrolled out of view has no
+                // node to focus, which left the remote nowhere to go (#222).
+                val focused = s.episodes.firstOrNull { it.index == s.currentEpisodeIndex } ?: s.episodes.first()
+                val grid = rememberLazyGridState(initialFirstVisibleItemIndex = s.episodes.indexOf(focused))
                 // The panel is 250–330dp wide depending on the video's shape: let the cell count follow.
-                LazyVerticalGrid(GridCells.Adaptive(52.dp), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(4.dp), modifier = listModifier) {
+                LazyVerticalGrid(GridCells.Adaptive(52.dp), state = grid, horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp), contentPadding = PaddingValues(4.dp), modifier = listModifier) {
                     items(s.episodes, key = { it.index }) { ep ->
                         EpisodeCell(
                             ep.index + 1,
                             ep.index == s.currentEpisodeIndex,
-                            if (isTv && ep.index == s.currentEpisodeIndex) Modifier.focusRequester(first) else Modifier,
+                            if (isTv && ep == focused) Modifier.focusRequester(first) else Modifier,
                         ) { vm.playEpisode(ep.index); vm.intent(UiIntent.PickedFromList) }
                     }
                 }
@@ -849,7 +912,7 @@ private fun SideDrawer(vm: AppViewModel, s: PlaySession) {
     }
     if (isTv) LaunchedEffect(vm.comments is Load.Ready, s.sessionId) {
         withFrameNanos { }
-        runCatching { first.requestFocus() }
+        if (!first.requestFocus(FocusDirection.Enter)) panel.requestFocus()
     }
 }
 
