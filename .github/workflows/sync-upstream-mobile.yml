@@ -1,0 +1,121 @@
+name: Sync Upstream Mobile
+
+on:
+  schedule:
+    - cron: '17 */4 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: 'Rebuild even if the same mobile commit has already run'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream-mobile
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'dustweb/MyDouyin' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: mobile
+          fetch-depth: 0
+      - name: Merge latest stable upstream release without losing mobile changes
+        id: sync
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          tag="$(gh api repos/margbug01/MyDouyin/releases/latest --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected upstream release tag: $tag"; exit 1; }
+          git fetch --no-tags https://github.com/margbug01/MyDouyin.git "+refs/tags/$tag:refs/remotes/upstream/mobile-release"
+          target="$(git rev-parse 'refs/remotes/upstream/mobile-release^{commit}')"
+          target_version="$(git show "$target:mygo.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+          current_version="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
+          [[ "v$target_version" == "$tag" ]] || { echo "::error::Release tag and source version differ"; exit 1; }
+          printf 'Upstream: %s (%s)\nMobile base: %s\n' "$tag" "$target" "$current_version"
+          if git merge-base --is-ancestor "$target" HEAD; then
+            echo "Already contains upstream $tag."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            if ! python3 - "$current_version" "$target_version" <<'PY'
+          import sys
+          sys.exit(0 if tuple(map(int,sys.argv[2].split("."))) >= tuple(map(int,sys.argv[1].split("."))) else 1)
+          PY
+            then
+              echo "::error::Refusing an upstream version downgrade."
+              exit 1
+            fi
+            if ! git merge --no-commit --no-ff "$target"; then
+              # Continue only if this is a real merge with conflicts, not a fetch/configuration error.
+              git rev-parse --verify MERGE_HEAD >/dev/null || exit 1
+            fi
+            # Keep fork-owned workflows; do not import upstream automation or its token permissions.
+            git restore --source=HEAD --staged --worktree -- .github/workflows
+            conflicts="$(git diff --name-only --diff-filter=U)"
+            if [[ -n "$conflicts" ]]; then
+              {
+                echo '## Upstream sync blocked: manual merge required'
+                echo
+                echo "Release: $tag"
+                echo 'Conflicting paths:'
+                printf '%s\n' "$conflicts" | sed 's/^/- /'
+              } >> "$GITHUB_STEP_SUMMARY"
+              git merge --abort
+              echo "::error::Source merge conflict; existing mobile branch and signed Release are unchanged."
+              exit 1
+            fi
+            # Fail closed if an upstream change removes a required mobile identity or UI.
+            grep -Fq 'applicationId = "dev.dustweb.mydouyin.mobile"' tv/android/app/build.gradle.kts
+            grep -Fq 'mobileRevision' tv/android/app/build.gradle.kts
+            grep -Fq 'MobileBrowseLayout(vm)' tv/android/app/src/main/java/dev/margbug/mydouyin/tv/ui/AppRoot.kt
+            grep -Fq 'https://github.com/dustweb/MyDouyin/releases/latest/download/' internal/core/mobile_update.go
+            grep -Fq 'c.checkMobileUpdate' internal/core/update.go
+            grep -Fq 'MOBILE_SIGNING_BUNDLE' .github/workflows/mobile-build.yml
+            actual="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
+            [[ "$actual" == "$target_version" ]] || { git merge --abort; exit 1; }
+            git diff --cached --check
+            git commit -m "Merge upstream $tag into mobile"
+            git push origin HEAD:refs/heads/mobile
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+      - name: Dispatch mobile build only for a new source or explicit retry
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MOBILE_HEAD: ${{ steps.sync.outputs.head }}
+          UPSTREAM_TAG: ${{ steps.sync.outputs.tag }}
+          CHANGED: ${{ steps.sync.outputs.changed }}
+          FORCE: ${{ inputs.rebuild }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # A GITHUB_TOKEN push cannot trigger another push workflow. Explicit dispatch is allowed.
+          if [[ "$FORCE" != true ]]; then
+            prior="$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/mobile-build.yml/runs" -f branch=mobile -f head_sha="$MOBILE_HEAD" -f per_page=10 --jq '.workflow_runs[0] | if . == null then "" else "\(.status)/\(.conclusion // "pending")" end')"
+            if [[ -n "$prior" ]]; then
+              echo "This source already has a build: $prior. No duplicate scheduled build."
+              echo "Already built/attempted $UPSTREAM_TAG: $prior. Use Run workflow with rebuild for a manual retry." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            # Do not rebuild an already published source even if old Actions history was pruned.
+            latest="$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name 2>/dev/null || true)"
+            if [[ -n "$latest" ]] && [[ "$(git rev-list -n 1 "$latest" 2>/dev/null || true)" == "$MOBILE_HEAD" ]]; then
+              echo "Already published $latest."
+              exit 0
+            fi
+          fi
+          gh workflow run mobile-build.yml --repo "$GITHUB_REPOSITORY" --ref mobile
+          echo "Dispatched signed mobile build for $UPSTREAM_TAG ($MOBILE_HEAD)." >> "$GITHUB_STEP_SUMMARY"

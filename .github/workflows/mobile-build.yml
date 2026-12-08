@@ -1,0 +1,187 @@
+name: Android Mobile Build
+
+on:
+  push:
+    branches: [mobile]
+    paths:
+      - 'tv/android/**'
+      - 'cmd/tvcore/**'
+      - 'internal/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'mygo.json'
+      - 'scripts/build-android-tv-core.sh'
+      - '.github/workflows/mobile-build.yml'
+      - '.github/mobile-build-trigger'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mobile-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arm64:
+    if: github.ref == 'refs/heads/mobile'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Android SDK and NDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          sdk="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdk"
+          set +o pipefail
+          yes | "$sdk" --licenses > /dev/null
+          set -o pipefail
+          "$sdk" --install "platforms;android-37.2" "ndk;28.2.13676358"
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Build ARM64 Go core and validate JNI
+        shell: bash
+        run: |
+          chmod +x scripts/build-android-tv-core.sh tv/android/gradlew
+          scripts/build-android-tv-core.sh --abi arm64-v8a
+      - name: Test mobile update and upstream core contract
+        run: go test ./internal/core -run 'TestMobile|TestVersionsCompare|TestLatestTVVersion|TestPickTVAsset' -count=1
+      - name: Run Android unit tests
+        working-directory: tv/android
+        run: ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:testDebugUnitTest
+      - name: Configure fixed mobile release signing key
+        shell: bash
+        env:
+          MOBILE_SIGNING_BUNDLE: ${{ secrets.MOBILE_SIGNING_BUNDLE }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$MOBILE_SIGNING_BUNDLE" ]]; then
+            echo "::notice::Signing bundle is not configured; building a debug artifact only."
+            echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
+          else
+            python3 - <<'PY'
+          import base64, hashlib, json, os, pathlib, re, subprocess, sys
+          try:
+              bundle = json.loads(os.environ["MOBILE_SIGNING_BUNDLE"])
+              password = bundle["password"]
+              alias = bundle["alias"]
+              if not re.fullmatch(r"[0-9a-f]{48}", password) or alias != "mydouyin-mobile":
+                  raise ValueError("invalid signing bundle fields")
+              key = base64.b64decode(bundle["keystore_base64"], validate=True)
+              if not 1000 <= len(key) <= 20000:
+                  raise ValueError("invalid keystore size")
+              path = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mobile-release.p12"
+              path.write_bytes(key)
+              path.chmod(0o600)
+              # Check the public certificate directly from the supplied keystore before building.
+              cert = subprocess.run(
+                  ["keytool", "-exportcert", "-alias", alias, "-keystore", str(path),
+                   "-storetype", "PKCS12", "-storepass:env", "MOBILE_STOREPASS"],
+                  env={**os.environ, "MOBILE_STOREPASS": password},
+                  capture_output=True, check=True,
+              ).stdout
+              fingerprint = hashlib.sha256(cert).hexdigest()
+              print("Keystore certificate SHA-256:", fingerprint)
+              if fingerprint != "3a4d525c8c0f80049b77c8021722f78edf80a84b23e0e0994de1d63b67a9a2da":
+                  sys.exit("Signing bundle certificate does not match the pinned identity. Refusing to build a release.")
+              props = pathlib.Path("tv/android/keystore.properties")
+              props.write_text(f"storeFile={path}\nstorePassword={password}\nkeyAlias={alias}\nkeyPassword={password}\nstoreType=PKCS12\n")
+              props.chmod(0o600)
+          except Exception:
+              sys.exit("Invalid MOBILE_SIGNING_BUNDLE; refusing to publish.")
+          PY
+            echo "BUILD_VARIANT=release" >> "$GITHUB_ENV"
+          fi
+      - name: Build mobile APK
+        working-directory: tv/android
+        run: |
+          if [[ "$BUILD_VARIANT" == release ]]; then
+            ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:assembleRelease
+          else
+            ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:assembleDebug
+          fi
+      - name: Verify APK native library and signing
+        shell: bash
+        run: |
+          set -euo pipefail
+          apk="tv/android/app/build/outputs/apk/$BUILD_VARIANT/app-arm64-v8a-$BUILD_VARIANT.apk"
+          test -f "$apk"
+          unzip -l "$apk" > "$RUNNER_TEMP/apk-list.txt"
+          grep -F "lib/arm64-v8a/libmydouyin_core.so" "$RUNNER_TEMP/apk-list.txt"
+          signer="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -1)"
+          "$signer" verify --verbose "$apk"
+          if [[ "$BUILD_VARIANT" == release ]]; then
+            "$signer" verify --print-certs "$apk" > "$RUNNER_TEMP/mobile-cert.txt"
+            python3 - <<'PY'
+          import os, pathlib, re, sys
+          expected = "3a4d525c8c0f80049b77c8021722f78edf80a84b23e0e0994de1d63b67a9a2da"
+          report = (pathlib.Path(os.environ["RUNNER_TEMP"]) / "mobile-cert.txt").read_text()
+          # Different build-tools versions may vary in whitespace, letter case and colon formatting.
+          # Validate only APK signer certificate SHA-256 digests, never the source stamp or public key.
+          digests = []
+          for line in report.splitlines():
+              match = re.fullmatch(r"\s*(?:V\d+(?:\.\d+)?\s+)?Signer(?:\s*#?\s*\d+)?\s*:?\s+certificate\s+SHA[- ]?256\s+digest\s*:\s*([0-9a-fA-F:\t ]+)\s*", line, re.I)
+              if match:
+                  digest = re.sub(r"[:\s]", "", match.group(1)).lower()
+                  if re.fullmatch(r"[0-9a-f]{64}", digest):
+                      digests.append(digest)
+          print("Expected certificate SHA-256:", expected)
+          print("APK signer certificate SHA-256:", ", ".join(digests) or "(not parsed)")
+          if not digests:
+              # All information from apksigner --print-certs is public certificate metadata.
+              print(report)
+              sys.exit("Unable to parse APK signer certificate; refusing to publish.")
+          if set(digests) != {expected}:
+              sys.exit("APK signing certificate differs from the pinned identity; refusing to publish.")
+          print("Pinned mobile signing identity verified.")
+          PY
+          fi
+          mkdir -p dist
+          version="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
+          name="mydouyin-mobile-${version}.${GITHUB_RUN_NUMBER}-arm64-v8a"
+          if [[ "$BUILD_VARIANT" == debug ]]; then name="$name-debug"; fi
+          cp "$apk" "dist/$name.apk"
+          (cd dist && sha256sum *.apk > SHA256SUMS)
+          echo "MOBILE_VERSION=${version}.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyDouyin-Mobile-arm64-${{ github.run_number }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+      - name: Publish signed mobile release
+        if: env.BUILD_VARIANT == 'release' && github.ref == 'refs/heads/mobile'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="mobile-v$MOBILE_VERSION"
+          remote_head="$(git ls-remote origin refs/heads/mobile | cut -f1)"
+          if [[ "$remote_head" != "$GITHUB_SHA" ]]; then
+            echo "::notice::A newer source commit is available; skipping stale Release."
+            exit 0
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; preserving the published APK on rerun."
+            exit 0
+          fi
+          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "MyDouyin Mobile $MOBILE_VERSION" --notes "ARM64 Android mobile build. Independent application ID; retains upstream core." --latest
+      - name: Remove temporary signing material
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/mobile-release.jks" "$RUNNER_TEMP/mobile-release.p12" tv/android/keystore.properties
