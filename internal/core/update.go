@@ -188,7 +188,7 @@ func releaseGetFrom(ctx context.Context, base, name string) (*http.Response, err
 // checkUpdate is GET /api/v1/update?abis=arm64-v8a,armeabi-v7a.
 func (c *Core) checkUpdate(r *http.Request) (any, error) {
 	_ = updateProxy.Set(c.env.settings.Get().ProxyURL)
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
 	if isMobileBuild(c.cfg.AppVersion) {
 		return c.checkMobileUpdate(ctx, r)
@@ -215,7 +215,9 @@ func (c *Core) checkUpdate(r *http.Request) (any, error) {
 			}
 		}
 		out.Asset = pickTVAsset(sums, latest, legacy, abis)
-		out.Notes = releaseNotes(ctx, latest)
+		notesCtx, notesCancel := context.WithTimeout(r.Context(), 12*time.Second)
+		out.Notes = releaseNotes(notesCtx, latest)
+		notesCancel()
 	}
 	c.update.mu.Lock()
 	c.update.sums = sums

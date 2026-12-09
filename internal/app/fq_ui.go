@@ -173,6 +173,9 @@ func (a *app) fqView(c *ui.Context) {
 				}
 			})
 		})
+		if top := f.top(); top != nil && top.kind == fqPageDetail && top.detail != nil && top.detail.reviewsOpen {
+			a.fqDetailReviewsOverlay(c, f, top.detail)
+		}
 	})
 }
 
@@ -436,7 +439,7 @@ func (a *app) fqShelfCard(c *ui.Context, f *fqApp, it fq.ShelfItem) ui.Element {
 		}
 
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			ctaLabel := onOff(it.LastItemID != "", "继续阅读", "开始阅读")
+			ctaLabel := onOff(it.LastItemID != "" || it.LastOrder > 0, "继续阅读", "开始阅读")
 			resume := ui.ButtonBase(c.Key("resume")).Row().Height(26).PaddingX(10).Radius(7).Grow(1).Center().
 				FocusRing(false).Label(tl(ctaLabel))
 			resume.Background(onOff(resume.Hovered(), pal.accent.Alpha(0.20), pal.accent.Alpha(0.11)))
@@ -533,7 +536,7 @@ func (a *app) fqMallCategoryView(c *ui.Context, f *fqApp, inset float32) {
 				})
 			}
 			if len(cat.categories) > 0 {
-				ui.ScrollHorizontal(c.Key("fq-cat-main:"+cat.activeTab)).FillWidth().Height(32).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.ScrollHorizontal(c.Key("fq-cat-main:" + cat.activeTab)).FillWidth().Height(32).Gap(6).AlignItems(ui.Center).Children(func() {
 					for _, opt := range cat.categories {
 						if fqFilterChip(c, "fq-cm:"+opt.Value, opt.Name, cat.catID == opt.Value, true).Clicked() {
 							a.fqSelectMallCategory(opt.Value)
@@ -1031,7 +1034,7 @@ func (a *app) fqDetailHero(c *ui.Context, f *fqApp, d *fqDetailState, sum fq.Boo
 				// Action buttons
 				ui.Row(c).Gap(10).Margin(4, 0, 0, 0).AlignItems(ui.Center).Wrap().Children(func() {
 					readLabel := "开始阅读"
-					if shelfItem.LastItemID != "" {
+					if shelfItem.LastItemID != "" || shelfItem.LastOrder > 0 {
 						if shelfItem.LastOrder > 0 {
 							readLabel = fmt.Sprintf("继续阅读（第 %d 章）", shelfItem.LastOrder)
 						} else {
@@ -1055,6 +1058,10 @@ func (a *app) fqDetailHero(c *ui.Context, f *fqApp, d *fqDetailState, sum fq.Boo
 					shelfIcon := onOff(inShelf, iconCheck, fqIconPlus)
 					if fqActionPill(c, "fq-detail-shelf", shelfIcon, shelfLabel, inShelf).Clicked() {
 						a.fqToggleShelf(sum, chTotal)
+					}
+
+					if fqActionPill(c, "fq-detail-reviews", fqIconComment, "书评", d.reviewsOpen).Clicked() {
+						a.fqOpenDetailReviews(d)
 					}
 
 					a.fqDetailBatchActions(c, f, d, sum)
@@ -1477,7 +1484,7 @@ func (a *app) fqSettingsSection(
 				ui.Text(c, fmt.Sprintf("%.2f", float64(a.fqLineHeightPctValue())/100)).FontSize(12.5).TextColor(pal.muted).Width(40)
 			})
 		})
-		row("默认版心宽度", "正文栏最大宽度（520～1200 px）", func() {
+		row("默认版心宽度", "正文栏最大宽度（520～1800 px）", func() {
 			v := float64(a.fqPageWidthValue())
 			ui.Row(c).Gap(10).AlignItems(ui.Center).Children(func() {
 				if ui.Slider(c.Key("fqPageWidth"), &v, fqMinPageWidth, fqMaxPageWidth).Step(20).Width(140).Label(tl("番茄小说默认版心宽度")).Changed() {

@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,7 @@ import (
 	"douyin/internal/dy"
 	"douyin/internal/fq"
 	"douyin/internal/hub"
+	"douyin/internal/tiktok"
 	"douyin/internal/yt"
 )
 
@@ -64,7 +66,7 @@ func (a *app) setCompanion(on, byUser bool) {
 		dir = filepath.Dir(a.settingsFile)
 	}
 	name, _ := os.Hostname()
-	srv := companion.NewServer(companion.ServerConfig{StateDir: dir, Name: name}, a.companionHandlers())
+	srv := companion.NewServer(companion.ServerConfig{StateDir: dir, Name: name, Port: companionPortOverride()}, a.companionHandlers())
 	if err := srv.Start(); err != nil {
 		a.comp.err = "客厅伴侣服务没能启动：" + err.Error()
 		return
@@ -118,7 +120,7 @@ func (a *app) stopCompanion() {
 
 func (a *app) companionHandlers() companion.Handlers {
 	return companion.Handlers{
-		Export:    companionExport,
+		Export:    a.companionExport,
 		History:   a.hub,
 		YTPrepare: a.companionYT,
 		WebEval:   a.companionWebEval,
@@ -134,6 +136,7 @@ var companionFiles = map[string][]string{
 		"Douyin/settings.json",
 		"Douyin/live-follows.json",
 		"Douyin/ximalaya-subs.json",
+		"Douyin/dongpian-history.json",
 		"Douyin/fanqie/fanqie-shelf.json",
 		"Douyin/tvbox/tvbox-state.json",
 		"Douyin/tvbox/tvbox-favorites.json",
@@ -147,14 +150,17 @@ var companionFiles = map[string][]string{
 		"Douyin/hongguo-session.json",
 		"Douyin/hongguo-device.json",
 		"Douyin/ximalaya-session.json",
+		"Douyin/dongpian-session.json",
 		"Douyin/huya-cookies.json",
 		"Douyin/douyu-cookies.json",
 		"Douyin/cookies.json",
-		"TikTok/cookies.json",
 	},
 }
 
-const companionFanqieSessionPath = "Douyin/fanqie/fanqie-session.json"
+const (
+	companionFanqieSessionPath = "Douyin/fanqie/fanqie-session.json"
+	companionTikTokCookiesPath = "TikTok/cookies.json"
+)
 
 // companionFanqieSessionFn reads the desktop's persisted Fanqie web session
 // JSON for companion export. Swapped in tests so unit tests never trigger OS
@@ -168,25 +174,60 @@ func readDesktopFanqieSession() (string, error) {
 	return newFQKeychainSecretStore(mygo.Secrets).Get(fq.AuthSecretKey)
 }
 
-func companionExport(_ context.Context, parts []string) (companion.Export, error) {
+func companionExport(ctx context.Context, parts []string) (companion.Export, error) {
+	return companionExportWithPlugins(ctx, parts, nil)
+}
+
+func (a *app) companionExport(ctx context.Context, parts []string) (companion.Export, error) {
+	return companionExportWithPlugins(ctx, parts, a.pluginIDs())
+}
+
+func companionExportWithPlugins(_ context.Context, parts []string, extraPluginIDs []string) (companion.Export, error) {
 	root, err := os.UserConfigDir()
 	if err != nil {
 		return companion.Export{}, err
 	}
 	var out companion.Export
+	seenPath := map[string]bool{}
+	addFile := func(rel string) {
+		if seenPath[rel] {
+			return
+		}
+		b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		if err != nil {
+			return // not signed in there, or never set up
+		}
+		seenPath[rel] = true
+		out.Files = append(out.Files, companion.File{Path: rel, Data: b})
+	}
 	for _, part := range parts {
 		for _, rel := range companionFiles[part] {
-			b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
-			if err != nil {
-				continue // not signed in there, or never set up
-			}
-			out.Files = append(out.Files, companion.File{Path: rel, Data: b})
+			addFile(rel)
 		}
-		if part == companion.PartSessions && companionFanqieSessionFn != nil {
-			if raw, err := companionFanqieSessionFn(); err == nil && strings.TrimSpace(raw) != "" {
-				if encoded, err := fq.EncodeFileSecret(fq.AuthSecretKey, raw); err == nil {
-					out.Files = append(out.Files, companion.File{Path: companionFanqieSessionPath, Data: encoded})
+		switch part {
+		case companion.PartConfig:
+			for _, id := range extraPluginIDs {
+				if cleanID := sanitizePluginFileID(id); cleanID != "" {
+					addFile("Douyin/" + cleanID + "-history.json")
 				}
+			}
+		case companion.PartSessions:
+			for _, id := range extraPluginIDs {
+				if cleanID := sanitizePluginFileID(id); cleanID != "" {
+					addFile("Douyin/" + cleanID + "-session.json")
+				}
+			}
+			if companionFanqieSessionFn != nil {
+				if raw, err := companionFanqieSessionFn(); err == nil && strings.TrimSpace(raw) != "" {
+					if encoded, err := fq.EncodeFileSecret(fq.AuthSecretKey, raw); err == nil {
+						out.Files = append(out.Files, companion.File{Path: companionFanqieSessionPath, Data: encoded})
+					}
+				}
+			}
+			if raw, err := tiktok.ExportPersistedCookiesJSON(); err == nil && len(raw) > 0 {
+				out.Files = append(out.Files, companion.File{Path: companionTikTokCookiesPath, Data: raw})
+			} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+				log.Printf("companion: export tiktok cookies: %v", err)
 			}
 		}
 	}
@@ -366,6 +407,18 @@ func (a *app) companionAddrNote(port int) string {
 		a.comp.lanAddrsAt = time.Now()
 	}
 	return companionAddressNote(a.comp.lanAddrs, port)
+}
+
+func companionPortOverride() int {
+	raw := strings.TrimSpace(os.Getenv("MYDOUYIN_COMPANION_PORT"))
+	if raw == "" {
+		return 0
+	}
+	p, err := strconv.Atoi(raw)
+	if err != nil || p < 1 || p > 65535 {
+		return 0
+	}
+	return p
 }
 
 func companionAddressNote(addrs []string, port int) string {

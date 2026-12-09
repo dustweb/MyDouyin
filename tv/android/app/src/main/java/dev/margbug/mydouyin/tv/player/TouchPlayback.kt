@@ -25,12 +25,11 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Lock
-import androidx.compose.material.icons.outlined.LockOpen
+import dev.margbug.mydouyin.tv.ui.theme.TvIcons
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -72,19 +71,53 @@ import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import kotlinx.coroutines.delay
 import kotlin.math.roundToLong
 
+internal enum class TouchVideoScale { FIT, ZOOM }
+
+/**
+ * Picks [TouchVideoScale.ZOOM] vs [TouchVideoScale.FIT] for the mobile short-video stage (#407).
+ *
+ * On portrait phones (e.g. 9:18..9:21), vertical short dramas (~9:16) are close enough in aspect
+ * ratio that center-cropping fills the screen edge-to-edge behind the translucent status bar
+ * without top, bottom, or side black bars. Landscape screens, wider videos (3:4, 1:1, 16:9), and
+ * wide portrait tablets stay [TouchVideoScale.FIT] so picture content and subtitles stay uncropped.
+ */
+internal fun touchShortVideoScale(stageWidth: Dp, stageHeight: Dp, videoAspect: Float): TouchVideoScale {
+    if (stageWidth <= 0.dp || stageHeight <= 0.dp) return TouchVideoScale.FIT
+    if (!videoAspect.isFinite() || videoAspect <= 0f) return TouchVideoScale.FIT
+    val stageAspect = stageWidth.value / stageHeight.value
+    if (stageAspect >= 1f || videoAspect >= 0.7f) return TouchVideoScale.FIT
+    val zoom = if (videoAspect >= stageAspect) {
+        videoAspect / stageAspect <= 1.38f
+    } else {
+        stageAspect / videoAspect <= 1.15f
+    }
+    return if (zoom) TouchVideoScale.ZOOM else TouchVideoScale.FIT
+}
+
 @OptIn(UnstableApi::class)
 @Composable
-internal fun TouchPlayerSurface(pb: PlaybackController, modifier: Modifier) {
+internal fun TouchPlayerSurface(
+    pb: PlaybackController,
+    modifier: Modifier,
+    scale: TouchVideoScale = TouchVideoScale.FIT,
+) {
+    val targetResizeMode = when (scale) {
+        TouchVideoScale.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+        TouchVideoScale.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+    }
     AndroidView(
         factory = { context -> PlayerView(context).apply {
             useController = false
-            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+            resizeMode = targetResizeMode
             setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
             setEnableComposeSurfaceSyncWorkaround(true)
         } },
         modifier = modifier,
         onRelease = { it.player = null },
-        update = { it.player = pb.player },
+        update = { view ->
+            if (view.resizeMode != targetResizeMode) view.resizeMode = targetResizeMode
+            if (view.player !== pb.player) view.player = pb.player
+        },
     )
 }
 
@@ -99,11 +132,19 @@ internal fun TouchPlayerHeader(title: String, visible: Boolean, modifier: Modifi
             }
         }
     }
-    if (!visible) return
+    if (!visible) {
+        Box(
+            modifier.fillMaxWidth()
+                .background(Brush.verticalGradient(listOf(Color(0x40000000), Color.Transparent)))
+                .windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+                .height(12.dp),
+        )
+        return
+    }
     val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
     Row(
         modifier.fillMaxWidth()
-            .background(Brush.verticalGradient(listOf(Color(0xCC000000), Color.Transparent)))
+            .background(Brush.verticalGradient(listOf(Color(0xA6000000), Color(0x4D000000), Color.Transparent)))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             .padding(horizontal = 16.dp, vertical = 10.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -248,7 +289,7 @@ internal fun BoxScope.TouchLockLayer(lock: TouchLock, controlsShown: Boolean, on
                 contentAlignment = Alignment.Center,
             ) {
                 Image(
-                    if (lock.locked) Icons.Outlined.Lock else Icons.Outlined.LockOpen, null,
+                    if (lock.locked) TvIcons.Lock else TvIcons.LockOpen, null,
                     colorFilter = ColorFilter.tint(Color.White), modifier = Modifier.size(24.dp),
                 )
             }

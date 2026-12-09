@@ -26,21 +26,22 @@ import (
 type stubBiliService struct {
 	mu sync.Mutex
 
-	recommendFn  func(ctx context.Context, freshIdx int) ([]bili.Video, error)
-	regionFn     func(ctx context.Context, tid int, page int) ([]bili.Video, bool, error)
-	popularFn    func(ctx context.Context, page int) ([]bili.Video, bool, error)
-	rankingFn    func(ctx context.Context, rid int) ([]bili.Video, error)
-	searchFn     func(ctx context.Context, keyword string, page int) ([]bili.Video, bool, error)
-	suggestFn    func(ctx context.Context, term string) ([]string, error)
-	hotSearchFn  func(ctx context.Context) ([]bili.HotWord, error)
-	detailFn     func(ctx context.Context, bvid string) (bili.VideoDetail, error)
-	relatedFn    func(ctx context.Context, bvid string) ([]bili.Video, error)
-	playURLFn    func(ctx context.Context, bvid string, cid int64, qn int) (bili.Playback, error)
-	danmakuFn    func(ctx context.Context, cid int64, duration time.Duration) ([]bili.Danmaku, error)
-	commentsFn   func(ctx context.Context, aid int64, offset string, sortMode int) (bili.CommentPage, error)
-	repliesFn    func(ctx context.Context, aid, rootRPID int64, page int) (bili.CommentPage, error)
-	resolveFn    func(ctx context.Context, rawURL string) (string, error)
-	fetchImageFn func(url string) ([]byte, error)
+	recommendFn    func(ctx context.Context, freshIdx int) ([]bili.Video, error)
+	appRecommendFn func(ctx context.Context, idx int, pull bool) ([]bili.Video, error)
+	regionFn       func(ctx context.Context, tid int, page int) ([]bili.Video, bool, error)
+	popularFn      func(ctx context.Context, page int) ([]bili.Video, bool, error)
+	rankingFn      func(ctx context.Context, rid int) ([]bili.Video, error)
+	searchFn       func(ctx context.Context, keyword string, page int) ([]bili.Video, bool, error)
+	suggestFn      func(ctx context.Context, term string) ([]string, error)
+	hotSearchFn    func(ctx context.Context) ([]bili.HotWord, error)
+	detailFn       func(ctx context.Context, bvid string) (bili.VideoDetail, error)
+	relatedFn      func(ctx context.Context, bvid string) ([]bili.Video, error)
+	playURLFn      func(ctx context.Context, bvid string, cid int64, qn int) (bili.Playback, error)
+	danmakuFn      func(ctx context.Context, cid int64, duration time.Duration) ([]bili.Danmaku, error)
+	commentsFn     func(ctx context.Context, aid int64, offset string, sortMode int) (bili.CommentPage, error)
+	repliesFn      func(ctx context.Context, aid, rootRPID int64, page int) (bili.CommentPage, error)
+	resolveFn      func(ctx context.Context, rawURL string) (string, error)
+	fetchImageFn   func(url string) ([]byte, error)
 
 	// Phase 2 auth, subtitles/chapters, and interaction hooks
 	loggedIn        bool
@@ -48,6 +49,7 @@ type stubBiliService struct {
 	navFn           func(ctx context.Context) (bili.Account, bool, error)
 	qrGenerateFn    func(ctx context.Context) (bili.QRCode, error)
 	qrPollFn        func(ctx context.Context, key string) (bili.QRPollResult, error)
+	importCookieFn  func(ctx context.Context, raw string) (bili.Account, error)
 	refreshCookieFn func(ctx context.Context) (bool, error)
 	logoutFn        func(ctx context.Context) error
 	playerInfoFn    func(ctx context.Context, bvid string, cid int64) (bili.PlayerInfo, error)
@@ -59,7 +61,11 @@ type stubBiliService struct {
 	tripleVideoFn   func(ctx context.Context, bvid string) (bili.VideoRelation, error)
 	favFoldersFn    func(ctx context.Context, aid int64) ([]bili.FavFolder, error)
 	favoriteVideoFn func(ctx context.Context, aid int64, addIDs, delIDs []int64) error
+	batchDelFavFn   func(ctx context.Context, folderID int64, aids []int64) error
+	moveFavFn       func(ctx context.Context, srcFolderID, dstFolderID int64, aids []int64) error
+	cleanInvalidFn  func(ctx context.Context, folderID int64) error
 	followAuthorFn  func(ctx context.Context, mid int64, follow bool) error
+	blockAuthorFn   func(ctx context.Context, mid int64, blocked bool) error
 	postCommentFn   func(ctx context.Context, aid, rootRPID, parentRPID int64, message string) (bili.Comment, error)
 	likeCommentFn   func(ctx context.Context, aid, rpid int64, like bool) error
 	sendDanmakuFn   func(ctx context.Context, aid, cid int64, at time.Duration, text string, color uint32, mode int) (int64, error)
@@ -103,6 +109,16 @@ func (s *stubBiliService) Recommend(ctx context.Context, freshIdx int) ([]bili.V
 	s.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, freshIdx)
+	}
+	return nil, nil
+}
+
+func (s *stubBiliService) AppRecommend(ctx context.Context, idx int, pull bool) ([]bili.Video, error) {
+	s.mu.Lock()
+	fn := s.appRecommendFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, idx, pull)
 	}
 	return nil, nil
 }
@@ -299,6 +315,16 @@ func (s *stubBiliService) QRPoll(ctx context.Context, key string) (bili.QRPollRe
 	return bili.QRPollResult{Status: bili.QRWaiting, Message: "等待扫码"}, nil
 }
 
+func (s *stubBiliService) ImportCookie(ctx context.Context, raw string) (bili.Account, error) {
+	s.mu.Lock()
+	fn := s.importCookieFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, raw)
+	}
+	return bili.Account{}, nil
+}
+
 func (s *stubBiliService) CheckAndRefreshCookie(ctx context.Context) (bool, error) {
 	s.mu.Lock()
 	fn := s.refreshCookieFn
@@ -411,12 +437,52 @@ func (s *stubBiliService) FavoriteVideo(ctx context.Context, aid int64, addIDs, 
 	return nil
 }
 
+func (s *stubBiliService) BatchDeleteFavResources(ctx context.Context, folderID int64, aids []int64) error {
+	s.mu.Lock()
+	fn := s.batchDelFavFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, folderID, aids)
+	}
+	return nil
+}
+
+func (s *stubBiliService) MoveFavResources(ctx context.Context, srcFolderID, dstFolderID int64, aids []int64) error {
+	s.mu.Lock()
+	fn := s.moveFavFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, srcFolderID, dstFolderID, aids)
+	}
+	return nil
+}
+
+func (s *stubBiliService) CleanInvalidFavResources(ctx context.Context, folderID int64) error {
+	s.mu.Lock()
+	fn := s.cleanInvalidFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, folderID)
+	}
+	return nil
+}
+
 func (s *stubBiliService) FollowAuthor(ctx context.Context, mid int64, follow bool) error {
 	s.mu.Lock()
 	fn := s.followAuthorFn
 	s.mu.Unlock()
 	if fn != nil {
 		return fn(ctx, mid, follow)
+	}
+	return nil
+}
+
+func (s *stubBiliService) SetAuthorBlocked(ctx context.Context, mid int64, blocked bool) error {
+	s.mu.Lock()
+	fn := s.blockAuthorFn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, mid, blocked)
 	}
 	return nil
 }
@@ -796,8 +862,8 @@ func TestBiliModeSwitchLazyInitAndPersistence(t *testing.T) {
 		t.Fatalf("expected lazy bili init in Douyin mode, got initCalls=%d", initCalls)
 	}
 
-	// Cmd+4 enters MyBili mode.
-	tt.Key(ui.Cmd, ui.Key4)
+	// Cmd+3 enters MyBili mode (video community group primary).
+	tt.Key(ui.Cmd, ui.Key3)
 	tt.Frame()
 	if a.mode != modeBili || a.windowTitle() != "MyBili" || a.brandLogo() != biliLogo {
 		t.Fatalf("mode=%v title=%q logo=%v", a.mode, a.windowTitle(), a.brandLogo())
@@ -2939,4 +3005,166 @@ func TestBiliHomeCoversOutliveAVideo(t *testing.T) {
 	if n := fetches.Load() - before; n > 1 || kept < 12 { // the video's own cover, at its size
 		t.Fatalf("%d pictures fetched again, %d covers kept", n, kept)
 	}
+}
+
+// #408: a user-chosen low Bilibili quality (e.g. 480P/360P) must stay sticky
+// when opening subsequent videos instead of jumping back to 4K/1080P60.
+func TestBiliChosenQualityPersistsAcrossVideos(t *testing.T) {
+	t.Parallel()
+	var (
+		mu       sync.Mutex
+		reqCalls []struct {
+			bvid string
+			qn   int
+		}
+	)
+	svc := &stubBiliService{
+		playURLFn: func(_ context.Context, bvid string, cid int64, qn int) (bili.Playback, error) {
+			mu.Lock()
+			reqCalls = append(reqCalls, struct {
+				bvid string
+				qn   int
+			}{bvid: bvid, qn: qn})
+			mu.Unlock()
+			gotQN := qn
+			if gotQN == 0 {
+				gotQN = 116
+			}
+			return bili.Playback{
+				BVID:         bvid,
+				CID:          cid,
+				Quality:      gotQN,
+				QualityLabel: bili.QualityLabel(gotQN),
+				URL:          fmt.Sprintf("https://cdn.example/%s-%d.m4s", bvid, gotQN),
+				Duration:     3 * time.Minute,
+				DASH: &bili.DASHStream{
+					Video: bili.DASHMedia{ID: gotQN, URLs: []string{fmt.Sprintf("https://cdn.example/%s-%d.m4s", bvid, gotQN)}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.64001f"},
+				},
+			}, nil
+		},
+	}
+	a, tt, _ := newBiliTestApp(t, svc)
+	a.switchMode(modeBili)
+
+	a.biliOpenVideo(bili.Video{AID: 1, BVID: "BV1first0001", CID: 101, Title: "第一个视频"})
+	waitUntil(t, a, tt, "first video opened", func() bool {
+		return a.bili.player != nil && a.bili.player.pl.vp != nil && a.bili.player.pb.Quality == 116
+	})
+
+	// User explicitly switches down to 480P (qn=32).
+	a.biliSetQuality(32, "480P")
+	waitUntil(t, a, tt, "first video switched to 480P", func() bool {
+		return a.bili.player != nil && a.bili.player.pl.vp != nil && a.bili.player.pb.Quality == 32
+	})
+
+	// Opening a second video must keep qn=32 instead of jumping back to 116/120.
+	a.biliOpenVideo(bili.Video{AID: 2, BVID: "BV1second002", CID: 202, Title: "第二个视频"})
+	waitUntil(t, a, tt, "second video opened at sticky 480P", func() bool {
+		return a.bili.player != nil && a.bili.player.video.BVID == "BV1second002" && a.bili.player.pl.vp != nil
+	})
+	if got := a.bili.player.pb.Quality; got != 32 {
+		t.Fatalf("second video quality = %d, want sticky 32 (480P)", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	last := reqCalls[len(reqCalls)-1]
+	if last.bvid != "BV1second002" || last.qn != 32 {
+		t.Fatalf("second video PlayURL call = %+v, want {BV1second002 32}", last)
+	}
+}
+
+// #408: when a high-bitrate DASH rendition times out loading its index,
+// biliLoadStream skips same-tier alternate codecs and automatically degrades
+// to a lower-bitrate rendition (including re-requesting a lower AcceptQualities
+// tier when FallbackDASH has no lower tier).
+func TestBiliDASHTimeoutDegradesToLowerBitrate(t *testing.T) {
+	t.Parallel()
+
+	// Case 1: 4K AVC times out -> skips 4K HEVC (same tier) -> succeeds on 720P.
+	t.Run("skips-same-tier-codec-on-timeout", func(t *testing.T) {
+		svc := &stubBiliService{
+			playURLFn: func(_ context.Context, bvid string, cid int64, _ int) (bili.Playback, error) {
+				return bili.Playback{
+					BVID: bvid, CID: cid, Quality: 120, Duration: 5 * time.Minute,
+					DASH: &bili.DASHStream{Video: bili.DASHMedia{ID: 120, URLs: []string{"https://cdn.example/4k-avc.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.640033"}},
+					FallbackDASH: []*bili.DASHStream{
+						{Video: bili.DASHMedia{ID: 120, URLs: []string{"https://cdn.example/4k-hevc.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "hev1.1.6.L153.90"}},
+						{Video: bili.DASHMedia{ID: 64, URLs: []string{"https://cdn.example/720p.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.64001f"}},
+					},
+				}, nil
+			},
+		}
+		a, tt, _ := newBiliTestApp(t, svc)
+		open := a.openBiliStream
+		var tried []string
+		a.openBiliStream = func(ctx context.Context, u string, opts media.StreamOptions, native bool) (players, error) {
+			tried = append(tried, u)
+			if strings.Contains(u, "4k-") {
+				return players{}, fmt.Errorf("media: load DASH video index: %w", context.DeadlineExceeded)
+			}
+			return open(ctx, u, opts, native)
+		}
+		a.switchMode(modeBili)
+		a.biliOpenVideo(bili.Video{AID: 1, BVID: "BV1slow4k001", CID: 11, Title: "慢网4K"})
+		waitUntil(t, a, tt, "degraded to 720P", func() bool {
+			return a.bili.player != nil && a.bili.player.pl.vp != nil
+		})
+		if got := a.bili.player.pb.Quality; got != 64 {
+			t.Fatalf("quality = %d, want 64", got)
+		}
+		for _, u := range tried {
+			if strings.Contains(u, "4k-hevc") {
+				t.Fatalf("should have skipped same-tier 4k-hevc after 4k timeout, tried=%v", tried)
+			}
+		}
+	})
+
+	// Case 2: primary 1080P60 times out with no lower FallbackDASH -> re-queries
+	// PlayURL at lower AcceptQualities tier (64/720P) and succeeds.
+	t.Run("requeries-lower-accept-quality-on-timeout", func(t *testing.T) {
+		var requestedQNs []int
+		svc := &stubBiliService{
+			playURLFn: func(_ context.Context, bvid string, cid int64, qn int) (bili.Playback, error) {
+				requestedQNs = append(requestedQNs, qn)
+				accept := []bili.QualityOption{
+					{QN: 116, Label: "1080P60"},
+					{QN: 64, Label: "720P"},
+					{QN: 32, Label: "480P"},
+				}
+				if qn == 64 {
+					return bili.Playback{
+						BVID: bvid, CID: cid, Quality: 64, QualityLabel: "720P",
+						AcceptQualities: accept,
+						Duration:        5 * time.Minute,
+						DASH:            &bili.DASHStream{Video: bili.DASHMedia{ID: 64, URLs: []string{"https://cdn.example/720p.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.64001f"}},
+					}, nil
+				}
+				return bili.Playback{
+					BVID: bvid, CID: cid, Quality: 116, QualityLabel: "1080P60",
+					AcceptQualities: accept,
+					Duration:        5 * time.Minute,
+					DASH:            &bili.DASHStream{Video: bili.DASHMedia{ID: 116, URLs: []string{"https://cdn.example/1080p60.m4s"}, InitRange: "0-9", IndexRange: "10-19", Codecs: "avc1.640032"}},
+				}, nil
+			},
+		}
+		a, tt, _ := newBiliTestApp(t, svc)
+		open := a.openBiliStream
+		a.openBiliStream = func(ctx context.Context, u string, opts media.StreamOptions, native bool) (players, error) {
+			if strings.Contains(u, "1080p60") {
+				return players{}, fmt.Errorf("media: load DASH video index: %w", context.DeadlineExceeded)
+			}
+			return open(ctx, u, opts, native)
+		}
+		a.switchMode(modeBili)
+		a.biliOpenVideo(bili.Video{AID: 2, BVID: "BV1slow60002", CID: 22, Title: "慢网60帧"})
+		waitUntil(t, a, tt, "re-queried and played 720P", func() bool {
+			return a.bili.player != nil && a.bili.player.pl.vp != nil && a.bili.player.errMsg == ""
+		})
+		if got := a.bili.player.pb.Quality; got != 64 {
+			t.Fatalf("quality = %d, want 64", got)
+		}
+		if len(requestedQNs) != 2 || requestedQNs[0] != 0 || requestedQNs[1] != 64 {
+			t.Fatalf("PlayURL qn sequence = %v, want [0 64]", requestedQNs)
+		}
+	})
 }

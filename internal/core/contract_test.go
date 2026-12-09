@@ -43,6 +43,9 @@ func contractFixtures() map[string]any {
 	settings := defaultSettings
 	settings.DanmakuBlock = []string{"剧透"}
 	settings.PreferredQuality = "1080P"
+	settings.HiddenModes = []Mode{ModeTikTok}
+	settings.NewModesDisabled = true
+	settings.KnownModes = append([]Mode(nil), AllModes...)
 	return map[string]any{
 		"startCoreConfig": Config{
 			DeviceID:        "android-tv-uuid",
@@ -167,6 +170,8 @@ func contractFixtures() map[string]any {
 			Title:             "标题",
 			Subtitle:          "第1集",
 			Author:            "UP主",
+			AuthorID:          "12345",
+			AuthorAvatar:      "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fa.jpg&source=bili",
 			Cover:             "http://127.0.0.1:43210/api/v1/image?url=https%3A%2F%2Fexample.com%2Fc.jpg&source=bili",
 			IsLive:            false,
 			IsVertical:        false,
@@ -230,7 +235,7 @@ func contractFixtures() map[string]any {
 		},
 		"searchResponse": map[string]any{
 			"sections": []SearchSection{
-				{Source: ModeBili, Label: "B站", Items: []MediaCard{card}, Error: "", NextCursor: "2"},
+				{Source: ModeBili, Kind: "video", Label: "B站", Items: []MediaCard{card}, Error: "", NextCursor: "2"},
 			},
 		},
 		"danmakuPage": map[string]any{

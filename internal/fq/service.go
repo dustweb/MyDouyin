@@ -50,17 +50,22 @@ func cacheLimitMBToBytes(mb int) (int64, error) {
 // capabilities (discovery, search, SSR reading, PUA font fallback, shelf/bookmarks,
 // bounded disk cache, web session auth, external sidecar, and custom book sources).
 type Service struct {
-	httpClient   *http.Client
-	limiter      *HostLimiter
-	web          *webClient
-	ohg          *OHGCatalog
-	app          *appClient
-	store        *Store
-	cache        *DiskCache
-	auth         *AuthManager
-	sourceStore  *SourceStore
-	sourceClient *SourceClient
-	now          func() time.Time
+	httpClient    *http.Client
+	limiter       *HostLimiter
+	web           *webClient
+	ohg           *OHGCatalog
+	app           *appClient
+	commentApp    *appClient
+	commentOrigin string
+	store         *Store
+	cache         *DiskCache
+	auth          *AuthManager
+	sourceStore   *SourceStore
+	sourceClient  *SourceClient
+	now           func() time.Time
+
+	commentMu              sync.Mutex
+	commentFallbackProfile *appProfile
 
 	sidecarMu sync.RWMutex
 	sidecar   *SidecarClient
@@ -116,20 +121,28 @@ func NewService(cfg Config) (*Service, error) {
 	if err != nil {
 		return nil, err
 	}
+	var profilePath string
+	if cfg.Dir != "" {
+		profilePath = filepath.Join(cfg.Dir, "fanqie-app-device.json")
+	}
+	commentOrigin := strings.TrimSuffix(strings.TrimSpace(cfg.CommentAPIOrigin), "/")
+	if commentOrigin == "" {
+		commentOrigin = strings.TrimSuffix(strings.TrimSpace(cfg.AppAPIOrigin), "/")
+	}
+	if commentOrigin == "" {
+		commentOrigin = defaultCommentAPIOrigin
+	}
+	commentApp := newAppClient(appClientOptions{
+		APIOrigin:      cfg.AppAPIOrigin,
+		RegisterOrigin: cfg.AppRegisterOrigin,
+		ProfilePath:    profilePath,
+		Limiter:        limiter,
+		HTTPClient:     hc,
+		Now:            now,
+	})
 	var app *appClient
 	if !cfg.DisableAppChannel {
-		var profilePath string
-		if cfg.Dir != "" {
-			profilePath = filepath.Join(cfg.Dir, "fanqie-app-device.json")
-		}
-		app = newAppClient(appClientOptions{
-			APIOrigin:      cfg.AppAPIOrigin,
-			RegisterOrigin: cfg.AppRegisterOrigin,
-			ProfilePath:    profilePath,
-			Limiter:        limiter,
-			HTTPClient:     hc,
-			Now:            now,
-		})
+		app = commentApp
 	}
 
 	var ohg *OHGCatalog
@@ -149,18 +162,20 @@ func NewService(cfg Config) (*Service, error) {
 	}
 
 	return &Service{
-		httpClient:   hc,
-		limiter:      limiter,
-		web:          newWebClient(cfg.WebBaseURL, cfg.SearchBaseURL, hc, customHC, limiter, auth, ua, now),
-		ohg:          ohg,
-		app:          app,
-		store:        store,
-		cache:        cache,
-		auth:         auth,
-		sourceStore:  sourceStore,
-		sourceClient: NewSourceClient(limiter, ua, now),
-		now:          now,
-		sidecar:      sidecar,
+		httpClient:    hc,
+		limiter:       limiter,
+		web:           newWebClient(cfg.WebBaseURL, cfg.SearchBaseURL, hc, customHC, limiter, auth, ua, now),
+		ohg:           ohg,
+		app:           app,
+		commentApp:    commentApp,
+		commentOrigin: commentOrigin,
+		store:         store,
+		cache:         cache,
+		auth:          auth,
+		sourceStore:   sourceStore,
+		sourceClient:  NewSourceClient(limiter, ua, now),
+		now:           now,
+		sidecar:       sidecar,
 	}, nil
 }
 
@@ -463,6 +478,9 @@ func (s *Service) Directory(ctx context.Context, sourceID, bookID string, refres
 		return nil, err
 	}
 	_ = s.cache.PutDirectory(srcID, bookID, dir)
+	if srcID == BuiltinSourceID && dir != nil && len(dir.Chapters) > 0 {
+		s.store.HydrateProgressFromDirectory(bookID, dir)
+	}
 	return dir, nil
 }
 
@@ -696,7 +714,7 @@ func (s *Service) ImportShelfJSON(data []byte) (importedItems, importedBookmarks
 }
 
 func (s *Service) FetchCloudShelf(ctx context.Context) ([]ShelfItem, error) {
-	items, _, err := s.web.fetchCloudShelf(ctx)
+	items, _, _, err := s.web.fetchCloudShelf(ctx)
 	return items, err
 }
 
@@ -716,12 +734,39 @@ func (s *Service) FetchCloudProgress(ctx context.Context) ([]CloudProgress, erro
 	return s.web.fetchCloudProgress(ctx)
 }
 
+func (s *Service) hydrateCloudProgress(entries []CloudProgress) []CloudProgress {
+	if len(entries) == 0 || s.cache == nil {
+		return entries
+	}
+	out := make([]CloudProgress, len(entries))
+	copy(out, entries)
+	for i := range out {
+		cp := &out[i]
+		if cp.ItemID == "" || (cp.ChapterOrder > 0 && cp.ChapterTitle != "") {
+			continue
+		}
+		dir, ok, err := s.cache.GetDirectory(BuiltinSourceID, cp.BookID)
+		if err != nil || !ok || dir == nil {
+			continue
+		}
+		if ord, title, found := lookupDirectoryChapter(dir, cp.ItemID); found {
+			if cp.ChapterOrder <= 0 && ord > 0 {
+				cp.ChapterOrder = ord
+			}
+			if cp.ChapterTitle == "" && title != "" {
+				cp.ChapterTitle = title
+			}
+		}
+	}
+	return out
+}
+
 func (s *Service) SyncCloudProgress(ctx context.Context) (int, error) {
 	entries, err := s.web.fetchCloudProgress(ctx)
 	if err != nil {
 		return 0, err
 	}
-	return s.store.MergeCloudProgress(entries)
+	return s.store.MergeCloudProgress(s.hydrateCloudProgress(entries))
 }
 
 func (s *Service) UploadCloudProgress(ctx context.Context, req CloudProgressUpload) error {

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"douyin/internal/dy"
+	"douyin/internal/plugin"
 
 	"github.com/egoist/mygo/ui"
 )
@@ -85,6 +86,18 @@ func TestEnglishLanguageSetting(t *testing.T) {
 		if len(left) > 0 {
 			t.Errorf("settings → %s still shows Chinese: %q", tl(name), left)
 		}
+		if name == "各模式专属" {
+			for i := range modeGroupCount {
+				lbl := tl(settingsModeGroupLabels[i])
+				if err := tt.Click(lbl); err != nil {
+					t.Fatalf("mode group %s: %v; %q", lbl, err, tt.Texts())
+				}
+				tt.Frame()
+				if left := han(tt.Texts(), keep...); len(left) > 0 {
+					t.Errorf("settings → %s → %s still shows Chinese: %q", tl(name), lbl, left)
+				}
+			}
+		}
 	}
 
 	flushTestSettings(t, a)
@@ -120,7 +133,7 @@ func TestEnglishLanguageSetting(t *testing.T) {
 func TestEnglishKeepsChoicesWorking(t *testing.T) {
 	setUILang(langEnglish)
 	defer setUILang("")
-	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, settingsOpen: true, settingsWasOpen: true})
+	a := withRoots(&app{pages: []*page{stub("推荐", 1)}, settingsOpen: true, settingsWasOpen: true, settingsPage: settingsWatch})
 	tt := newTester(a)
 	tt.Frame()
 	tvClickScrolled(t, a, tt, tl("下方"))
@@ -303,6 +316,42 @@ func TestEnglishModes(t *testing.T) {
 			a.xmSelectRoot(r)
 			look(t, a, tt, 3)
 		}
+	})
+	t.Run("mydongpian", func(t *testing.T) {
+		a := withRoots(&app{
+			pages:  []*page{stub("推荐", 1)},
+			posted: make(chan func(), 64),
+		})
+		dm, _ := a.ensurePluginRegistry().Manifest("dongpian")
+		registerEmptyPlugin(a, dm)
+		tt := newTester(a)
+		a.switchMode(pluginMode("dongpian"))
+		look(t, a, tt, 4)
+		for _, r := range []pluginRootKind{pluginRootCatalog, pluginRootShortDrama, pluginRootCalendar, pluginRootAISearch} {
+			a.pluginSelectRoot(r)
+			look(t, a, tt, 3)
+		}
+	})
+	t.Run("novavod", func(t *testing.T) {
+		a := withRoots(&app{
+			pages:  []*page{stub("推荐", 1)},
+			posted: make(chan func(), 64),
+		})
+		dm, _ := a.ensurePluginRegistry().Manifest("dongpian")
+		registerEmptyPlugin(a, dm)
+		registerEmptyPlugin(a, plugin.Manifest{
+			ID:           "novavod",
+			Name:         "MyNova",
+			Label:        "新影视",
+			Group:        plugin.GroupVODDrama,
+			AccentColor:  "#14B8A6",
+			Capabilities: []string{plugin.CapHome, plugin.CapCatalog, plugin.CapDetail, plugin.CapSearch},
+		})
+		tt := newTester(a)
+		a.switchMode(pluginMode("novavod"))
+		look(t, a, tt, 4)
+		a.pluginSelectRoot(pluginRootCatalog)
+		look(t, a, tt, 3)
 	})
 	t.Run("hub", func(t *testing.T) {
 		a := newHubApp(t) // loads settings, Chinese in them

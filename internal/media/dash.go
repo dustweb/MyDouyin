@@ -53,6 +53,9 @@ type DASHSource struct {
 	Audio          *DASHTrack
 	Duration       time.Duration
 	ForceMuxedFMP4 bool // forces single-stream muxed fMP4 HLS (used by cross-platform tests)
+	// Accel, when set, fetches the tracks' bytes over parallel connections
+	// and CDN hosts and the next video subsegments ahead (dash_ripper.go).
+	Accel *DASHAccel
 }
 
 type dashMuxMode int
@@ -64,7 +67,8 @@ const (
 
 type dashTrackState struct {
 	track      DASHTrack
-	findRanges bool // init/index ranges come from the file head, not the manifest
+	hosts      []string // track.URLs' hosts
+	findRanges bool     // init/index ranges come from the file head, not the manifest
 	initStart  int64
 	initEnd    int64
 	indexStart int64
@@ -97,12 +101,17 @@ type dashTrackState struct {
 	segMu    sync.Mutex
 	segOrder []int
 	segCache map[int][]fMP4Sample
+
+	// ahead holds video subsegments fetched ahead of the player; nil without
+	// DASHSource.Accel and for audio.
+	ahead *aheadCache
 }
 
 type dashPlan struct {
 	client  *http.Client
 	headers map[string]string
 	mode    dashMuxMode
+	accel   *DASHAccel // nil: one connection at a time, host after host
 
 	video *dashTrackState
 	audio *dashTrackState
@@ -120,6 +129,27 @@ type dashPlan struct {
 	playheadMu    sync.Mutex
 	playhead      time.Duration // where the picture is: audio.ts fetches no further than splitAhead past it
 	splitOver     bool          // restoreNative took the stream's own sound: audio.ts ends
+
+	onBytesMu sync.RWMutex
+	onBytes   func(int)
+}
+
+func (p *dashPlan) setOnBytes(fn func(int)) {
+	p.onBytesMu.Lock()
+	p.onBytes = fn
+	p.onBytesMu.Unlock()
+}
+
+func (p *dashPlan) noteBytes(n int) {
+	if n <= 0 {
+		return
+	}
+	p.onBytesMu.RLock()
+	fn := p.onBytes
+	p.onBytesMu.RUnlock()
+	if fn != nil {
+		fn(n)
+	}
 }
 
 const (
@@ -130,7 +160,7 @@ const (
 	dashAudioFile = "audio.mp4"
 )
 
-func newDASHPlan(ctx context.Context, client *http.Client, src *DASHSource, headers map[string]string) (*dashPlan, error) {
+func newDASHPlan(ctx context.Context, client *http.Client, src *DASHSource, headers map[string]string, onBytes func(int)) (*dashPlan, error) {
 	if src == nil {
 		return nil, errors.New("media: nil DASH source")
 	}
@@ -158,8 +188,13 @@ func newDASHPlan(ctx context.Context, client *http.Client, src *DASHSource, head
 		client:  client,
 		headers: headers,
 		mode:    mode,
+		accel:   src.Accel,
 		video:   vState,
 		audio:   aState,
+		onBytes: onBytes,
+	}
+	if p.accel != nil && p.accel.lookahead > 0 {
+		vState.ahead = &aheadCache{entries: map[int]*aheadEntry{}}
 	}
 
 	// Fetch video and audio init+sidx headers concurrently.
@@ -253,9 +288,11 @@ func newDASHTrackState(t DASHTrack) (*dashTrackState, error) {
 		return nil, fmt.Errorf("decrypt key must be 16 bytes (got %d)", len(t.DecryptKey))
 	}
 	t.URLs = urls
+	hosts := urlHosts(urls)
 	if strings.TrimSpace(t.InitRange) == "" || strings.TrimSpace(t.IndexRange) == "" {
 		return &dashTrackState{
 			track:      t,
+			hosts:      hosts,
 			findRanges: true,
 			segCache:   make(map[int][]fMP4Sample),
 		}, nil
@@ -270,6 +307,7 @@ func newDASHTrackState(t DASHTrack) (*dashTrackState, error) {
 	}
 	return &dashTrackState{
 		track:      t,
+		hosts:      hosts,
 		initStart:  iStart,
 		initEnd:    iEnd,
 		indexStart: xStart,
@@ -483,6 +521,13 @@ func (p *dashPlan) fetchUpstreamRange(ctx context.Context, ts *dashTrackState, s
 		return nil, fmt.Errorf("media: invalid DASH range %d-%d", start, end)
 	}
 	rangeHdr := fmt.Sprintf("bytes=%d-%d", start, end)
+	if p.accel != nil && !allowEOF {
+		buf, err := p.fetchAccel(ctx, ts, start, end)
+		if err == nil || ctx.Err() != nil {
+			return buf, err
+		}
+		log.Printf("dash: accelerated fetch of %s: %v; one connection instead", rangeHdr, err)
+	}
 	var lastErr error
 	for _, idx := range ts.orderedURLIndices() {
 		if ctx.Err() != nil {
@@ -507,7 +552,7 @@ func (p *dashPlan) fetchUpstreamRange(ctx context.Context, ts *dashTrackState, s
 			if hasTotal {
 				ts.setTotalSize(total)
 			}
-			body, rerr := io.ReadAll(io.LimitReader(resp.Body, want+1))
+			body, rerr := io.ReadAll(io.LimitReader(&progressReader{r: resp.Body, onBytes: p.noteBytes}, want+1))
 			resp.Body.Close()
 			atEOF := allowEOF && hasTotal && len(body) > 0 && start+int64(len(body)) == total
 			if rerr == nil && (int64(len(body)) == want || atEOF) {
@@ -525,15 +570,16 @@ func (p *dashPlan) fetchUpstreamRange(ctx context.Context, ts *dashTrackState, s
 			if resp.ContentLength > 0 {
 				ts.setTotalSize(resp.ContentLength)
 			}
+			counted := &progressReader{r: resp.Body, onBytes: p.noteBytes}
 			// Rare origin ignoring Range: skip to start and read want bytes.
 			if start > 0 {
-				if _, derr := io.CopyN(io.Discard, resp.Body, start); derr != nil {
+				if _, derr := io.CopyN(io.Discard, counted, start); derr != nil {
 					resp.Body.Close()
 					lastErr = derr
 					continue
 				}
 			}
-			body, rerr := io.ReadAll(io.LimitReader(resp.Body, want))
+			body, rerr := io.ReadAll(io.LimitReader(counted, want))
 			resp.Body.Close()
 			if rerr == nil && (int64(len(body)) == want || (allowEOF && len(body) > 0)) {
 				ts.setActiveURL(idx)
@@ -689,6 +735,9 @@ func (p *dashPlan) serveM4S(ctx context.Context, w http.ResponseWriter, r *http.
 		p.serveDecryptedM4S(ctx, w, r, ts, defaultCT)
 		return
 	}
+	if p.accel != nil && r.Method == http.MethodGet && p.serveAccel(ctx, w, r, ts, defaultCT) {
+		return
+	}
 
 	method := r.Method
 	if method != http.MethodHead {
@@ -775,16 +824,7 @@ func (p *dashPlan) serveDecryptedM4S(ctx context.Context, w http.ResponseWriter,
 			return
 		}
 	}
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Accept-Ranges", "bytes")
-	w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
-	w.Header().Set("Cache-Control", "no-store")
-	if partial {
-		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, total))
-		w.WriteHeader(http.StatusPartialContent)
-	} else {
-		w.WriteHeader(http.StatusOK)
-	}
+	writeRangeHeaders(w, contentType, start, end, total, partial)
 	if r.Method == http.MethodHead {
 		return
 	}
@@ -900,6 +940,30 @@ func (p *dashPlan) loadSegmentSamples(ctx context.Context, segIdx int, withAudio
 		return nil, nil, aErr
 	}
 	return vSamples, aSamples, nil
+}
+
+func (p *dashPlan) muxedInit(dur time.Duration) ([]byte, error) {
+	var (
+		aInit []byte
+		aMeta *InitTrackMeta
+	)
+	if p.audio != nil {
+		aInit = p.audio.initBytes
+		aMeta = p.audio.meta
+	}
+	return buildDASHMuxedInit(p.video.initBytes, p.video.meta, aInit, aMeta, p.video.track.Width, p.video.track.Height, dur)
+}
+
+func (p *dashPlan) muxedSegment(ctx context.Context, segIdx int) ([]byte, error) {
+	vSamples, aSamples, err := p.loadSegmentSamples(ctx, segIdx, true)
+	if err != nil {
+		return nil, err
+	}
+	var aMeta *InitTrackMeta
+	if p.audio != nil {
+		aMeta = p.audio.meta
+	}
+	return muxDASHSegmentToFMP4(uint32(segIdx+1), p.video.meta, vSamples, aMeta, aSamples)
 }
 
 func (p *dashPlan) serveMuxedFMP4Segment(ctx context.Context, w http.ResponseWriter, r *http.Request, segIdx int, withAudio bool) {

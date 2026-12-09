@@ -9,6 +9,8 @@ import dev.margbug.mydouyin.tv.core.PlayActions
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.QualityOption
 import dev.margbug.mydouyin.tv.core.TvSettings
+import dev.margbug.mydouyin.tv.ui.SleepTimerPreset
+import dev.margbug.mydouyin.tv.ui.SleepTimerState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import org.junit.Assert.assertEquals
@@ -28,6 +30,36 @@ class TouchPlaybackTest {
         assertEquals(DpSize(640.dp, 360.dp), fittedVideoSize(700.dp, 360.dp, wide))
         assertEquals(DpSize(202.5.dp, 360.dp), fittedVideoSize(700.dp, 360.dp, tall))
         assertEquals(DpSize(1920.dp, 1080.dp), fittedVideoSize(1920.dp, 1080.dp, wide))
+    }
+
+    @Test
+    fun portraitShortDramaFillsTallPhonesEdgeToEdgeWhileWiderVideosStayLetterboxed() {
+        val vertical = 9f / 16f
+        // Standard 9:16 vertical video on 9:16..9:21 portrait phones fills edge-to-edge without black bars (#407).
+        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(360.dp, 640.dp, vertical))
+        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(360.dp, 720.dp, vertical))
+        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(390.dp, 844.dp, vertical))
+        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(412.dp, 915.dp, vertical))
+        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(412.dp, 960.dp, vertical))
+        // Slightly taller vertical clip on a 9:18 phone also fills without skinny side bars.
+        assertEquals(TouchVideoScale.ZOOM, touchShortVideoScale(360.dp, 720.dp, 9f / 19.5f))
+
+        // Wider videos (16:9, 4:3, 1:1, 3:4) in portrait stay letterboxed and readable.
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 16f / 9f))
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 4f / 3f))
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 1f))
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 3f / 4f))
+
+        // Wide portrait tablets (3:4) and landscape screens stay FIT to avoid vertical cropping.
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(768.dp, 1024.dp, vertical))
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(915.dp, 412.dp, vertical))
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(915.dp, 412.dp, 16f / 9f))
+
+        // Degenerate dimensions or aspects degrade safely to FIT.
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(0.dp, 915.dp, vertical))
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 0.dp, vertical))
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, 0f))
+        assertEquals(TouchVideoScale.FIT, touchShortVideoScale(412.dp, 915.dp, Float.NaN))
     }
 
     @Test
@@ -62,9 +94,23 @@ class TouchPlaybackTest {
     }
 
     @Test
-    fun cleanScreenControlIsAlwaysThere() {
-        assertEquals(listOf("清屏"), shortFeedButtons(null, clean = false).map { it.label })
-        assertEquals(listOf("显示信息"), shortFeedButtons(null, clean = true).map { it.label })
+    fun cleanScreenAndSleepTimerControlsAreAlwaysThere() {
+        assertEquals(listOf("定时", "清屏"), shortFeedButtons(null, clean = false).map { it.label })
+        assertEquals(listOf("定时", "显示信息"), shortFeedButtons(null, clean = true).map { it.label })
+        val countdown = shortFeedButtons(
+            null,
+            clean = false,
+            sleepState = SleepTimerState.Countdown(SleepTimerPreset.MIN_30, 1799),
+        ).single { it.action == DockAction.SleepTimer }
+        assertEquals("定时 · 29:59", countdown.text)
+        assertEquals(true, countdown.selected)
+        val endOfEp = shortFeedButtons(
+            null,
+            clean = false,
+            sleepState = SleepTimerState.EndOfEpisode,
+        ).single { it.action == DockAction.SleepTimer }
+        assertEquals("定时 · 播完本集", endOfEp.text)
+        assertEquals(true, endOfEp.selected)
     }
 
     @Test
@@ -83,7 +129,7 @@ class TouchPlaybackTest {
         assertEquals("画质 1080p · 倍速 1.5×", picker.text)
         assertEquals("倍速 1.0×", playbackOptionsText(session(), 1f))
         assertEquals("live has no speed", "画质 1080p", playbackOptionsText(session(qualities = qualities, live = true), 1f))
-        assertEquals(listOf("清屏"), shortFeedButtons(session(live = true), clean = false).map { it.label })
+        assertEquals(listOf("定时", "清屏"), shortFeedButtons(session(live = true), clean = false).map { it.label })
     }
 
     @Test

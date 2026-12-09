@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
@@ -29,6 +31,7 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -39,11 +42,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
 import dev.margbug.mydouyin.tv.core.Mode
+import dev.margbug.mydouyin.tv.core.ModeInfo
 import dev.margbug.mydouyin.tv.core.ToastLevel
 import dev.margbug.mydouyin.tv.core.WebLoginSite
 import dev.margbug.mydouyin.tv.player.LongPlayerScreen
@@ -62,7 +67,7 @@ import dev.margbug.mydouyin.tv.ui.theme.TvDims
 import dev.margbug.mydouyin.tv.ui.theme.accentOf
 
 @Composable
-fun AppRoot(vm: AppViewModel) {
+fun AppRoot(vm: AppViewModel, onExit: () -> Unit = vm::exitForSleep) {
     val isTv = LocalIsTv.current
     MyDouyinTvTheme(accentOf(vm.mode, vm.modeInfo())) {
         CompositionLocalProvider(LocalImageLoader provides vm.imageLoader, LocalCoverUrl provides vm::coverUrl) {
@@ -76,7 +81,7 @@ fun AppRoot(vm: AppViewModel) {
                     )
                     is CoreUi.Failed -> CoreProblem("内核启动失败", core.message, vm::startCore)
                     is CoreUi.Crashed -> CoreProblem("内核上次启动时崩溃了", core.report, vm::startCore, log = true)
-                    CoreUi.Ready -> ReadyRoot(vm)
+                    CoreUi.Ready -> ReadyRoot(vm, onExit)
                 }
                 ToastHost(vm.toast, Modifier.align(Alignment.BottomCenter).then(if (isTv) Modifier else Modifier.safeDrawingPadding()))
             }
@@ -116,10 +121,11 @@ private fun CoreProblem(title: String, detail: String, retry: () -> Unit, log: B
 private fun baseOf(state: RemoteState): RemoteState = if (state is RemoteState.Modal) baseOf(state.returnTo) else state
 
 @Composable
-private fun ReadyRoot(vm: AppViewModel) {
+private fun ReadyRoot(vm: AppViewModel, onExit: () -> Unit) {
     val isTv = LocalIsTv.current
     val remote = vm.remote
     val base = baseOf(remote)
+    val sleepExpired = vm.sleepTimer.state.isExpired
     val holder = rememberSaveableStateHolder()
     val railFocus = remember { FocusRequester() }
     val contentFocus = remember { FocusRequester() }
@@ -145,11 +151,12 @@ private fun ReadyRoot(vm: AppViewModel) {
     val browseVisible = base is RemoteState.Browse || base is RemoteState.ModePicker
     if (browseVisible) {
         holder.SaveableStateProvider("browse") {
-            BrowseLayout(vm, railFocus, contentFocus, blocked = remote !is RemoteState.Browse)
+            BrowseLayout(vm, railFocus, contentFocus, blocked = remote !is RemoteState.Browse || sleepExpired)
         }
     }
     if (remote is RemoteState.ModePicker) ModePickerOverlay(vm)
-    if (base == RemoteState.DetailSheet) holder.SaveableStateProvider("detail") { DetailScreen(vm, blocked = remote is RemoteState.Modal) }
+    if (base == RemoteState.DetailSheet) holder.SaveableStateProvider("detail") { DetailScreen(vm, blocked = remote is RemoteState.Modal || sleepExpired) }
+    if (base == RemoteState.CreatorSheet) holder.SaveableStateProvider("creator") { CreatorScreen(vm, blocked = remote is RemoteState.Modal || sleepExpired) }
     if (base is RemoteState.LongPlayer) LongPlayerScreen(vm, base)
     if (base is RemoteState.ShortFeed) ShortFeedScreen(vm, base)
     if (base is RemoteState.Reader) ReaderScreen(vm, base)
@@ -158,9 +165,16 @@ private fun ReadyRoot(vm: AppViewModel) {
             ModalKind.PHONE_REMOTE -> PhoneRemoteModal(vm)
             ModalKind.LOGIN -> LoginModal(vm)
             ModalKind.LOGOUT -> AccountModal(vm)
+            ModalKind.SLEEP_TIMER -> SleepTimerModal(vm)
         }
     }
     WebLoginDialog(vm)
+    if (sleepExpired) {
+        SleepExpiredOverlay(
+            onContinue = vm::dismissSleepExpired,
+            onExit = onExit,
+        )
+    }
 }
 
 @Composable
@@ -186,7 +200,7 @@ private fun BrowseLayout(vm: AppViewModel, railFocus: FocusRequester, contentFoc
             onEnter = { if (blocked) cancelFocusChange() }
         },
     ) {
-        if (vm.page == Page.FEED && !vm.mode.vertical) HeroBackdrop(vm)
+        if (vm.page == Page.FEED && !vm.modeInfo().isVertical) HeroBackdrop(vm)
         Box(
             Modifier
                 .fillMaxSize()
@@ -226,11 +240,14 @@ private fun ContentPane(vm: AppViewModel) {
 
 // ------------------------------------------------------------------ overlays
 
-internal val MODE_PICKER_CARD_WIDTH = 112.dp
-internal val MODE_PICKER_CARD_HEIGHT = 136.dp
+internal val MODE_PICKER_CARD_WIDTH = 148.dp
+internal val MODE_PICKER_CARD_HEIGHT = 124.dp
+internal val MODE_PICKER_SUB_PILL_HEIGHT_TV = 32.dp
+internal val MODE_PICKER_SUB_PILL_HEIGHT_TOUCH = 36.dp
+internal val MODE_PICKER_SUB_PILL_GAP = 6.dp
 internal val MODE_PICKER_H_SPACING = 16.dp
 internal val MODE_PICKER_V_SPACING = 14.dp
-internal const val MODE_PICKER_MAX_COLUMNS = 5
+internal const val MODE_PICKER_MAX_COLUMNS = 3
 
 /** Columns per row for the mode picker: fits [availableWidth] without horizontal scrolling, capped at [maxColumns]. */
 internal fun modePickerColumns(
@@ -246,28 +263,45 @@ internal fun modePickerColumns(
     return minOf(count, maxColumns.coerceAtLeast(1), fitting)
 }
 
-/** Splits [modes] into eagerly composed rows so every mode card mounts on frame 1 (no off-screen LazyRow, #385). */
-internal fun modePickerRows(modes: List<Mode>, availableWidth: Dp): List<List<Mode>> {
-    val columns = modePickerColumns(availableWidth, modes.size)
-    return if (columns <= 0) emptyList() else modes.chunked(columns)
+/** Splits [groups] into eagerly composed rows so every group card mounts on frame 1 (no off-screen LazyRow, #385). */
+internal fun modePickerGroupRows(groups: List<ModeGroup>, availableWidth: Dp): List<List<ModeGroup>> {
+    val columns = modePickerColumns(availableWidth, groups.size)
+    return if (columns <= 0) emptyList() else groups.chunked(columns)
 }
 
-/** Initial focus target when opening the mode picker: the current mode if present, else the first mode. */
-internal fun modePickerInitialFocusMode(modes: List<Mode>, current: Mode): Mode? =
-    current.takeIf { it in modes } ?: modes.firstOrNull()
+/** Initial focus target when opening the mode picker: the group containing [current], else the first group. */
+internal fun modePickerInitialFocusGroup(
+    groups: List<ModeGroup>,
+    current: Mode,
+    modeInfos: List<ModeInfo> = emptyList(),
+): ModeGroup? =
+    groups.firstOrNull { current in it.modes(modeInfos) } ?: groups.firstOrNull()
+
+private fun modeStatusText(info: ModeInfo): String = when {
+    !info.ready -> "未就绪"
+    info.needsProxy -> "需要代理"
+    info.signedIn -> "已登录"
+    info.needsLogin -> "需要登录"
+    else -> "免登录"
+}
 
 @Composable
 private fun ModePickerOverlay(vm: AppViewModel) {
     val isTv = LocalIsTv.current
-    val modes = Mode.entries
-    val requesters = remember(modes) { modes.associateWith { FocusRequester() } }
-    val targetMode = modePickerInitialFocusMode(modes, vm.mode)
-    val targetFocus = targetMode?.let { requesters[it] }
-    val fallbackFocus = modes.firstOrNull()?.let { requesters[it] }
+    val groups = ModeGroup.visibleGroups(vm.hiddenModes, vm.modes)
+    val requesters = remember(groups) { groups.associateWith { FocusRequester() } }
+    val targetGroup = modePickerInitialFocusGroup(groups, vm.mode, vm.modes)
+    val targetFocus = targetGroup?.let { requesters[it] }
+    val fallbackFocus = groups.firstOrNull()?.let { requesters[it] }
+    val subPillHeight = if (isTv) MODE_PICKER_SUB_PILL_HEIGHT_TV else MODE_PICKER_SUB_PILL_HEIGHT_TOUCH
+    fun pick(m: Mode) {
+        vm.chooseMode(m)
+        vm.intent(UiIntent.ModeChosen)
+    }
     OverlayFrame(Color(0xE6000000), { vm.onKey(KeyInput(RemoteKey.BACK, KeyPhase.DOWN)) }) {
         BoxWithConstraints(contentAlignment = Alignment.Center) {
             val padH = if (isTv) 8.dp else 4.dp
-            val rows = modePickerRows(modes, maxWidth - padH * 2)
+            val rows = modePickerGroupRows(groups, maxWidth - padH * 2)
             Column(
                 modifier = Modifier
                     .verticalScroll(rememberScrollState())
@@ -276,7 +310,12 @@ private fun ModePickerOverlay(vm: AppViewModel) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text("切换模式", style = MaterialTheme.typography.headlineSmall, color = TvColors.text)
-                Text("模式会记住各自的浏览位置", style = MaterialTheme.typography.bodySmall, color = TvColors.textDim, modifier = Modifier.padding(top = 6.dp, bottom = 20.dp))
+                Text(
+                    "模式会记住各自的浏览位置 · 同组可直接切换子平台",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = TvColors.textDim,
+                    modifier = Modifier.padding(top = 6.dp, bottom = 20.dp),
+                )
                 Column(
                     modifier = if (targetFocus != null) Modifier.focusRestorer(targetFocus) else Modifier,
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -285,42 +324,16 @@ private fun ModePickerOverlay(vm: AppViewModel) {
                     rows.forEach { row ->
                         Row(
                             horizontalArrangement = Arrangement.spacedBy(MODE_PICKER_H_SPACING),
-                            verticalAlignment = Alignment.CenterVertically,
+                            verticalAlignment = Alignment.Top,
                         ) {
-                            row.forEach { m ->
-                                val info = vm.modeInfo(m)
-                                val accent = accentOf(m, info)
-                                CompositionLocalProvider(LocalAccent provides accent) {
-                                    TvSurface(
-                                        onClick = {
-                                            vm.chooseMode(m)
-                                            vm.intent(UiIntent.ModeChosen)
-                                        },
-                                        modifier = Modifier
-                                            .size(width = MODE_PICKER_CARD_WIDTH, height = MODE_PICKER_CARD_HEIGHT)
-                                            .focusRequester(requesters.getValue(m)),
-                                        shape = RoundedCornerShape(16.dp),
-                                    ) {
-                                        Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.SpaceBetween) {
-                                            Image(painterResource(m.icon), null, Modifier.size(40.dp))
-                                            Column {
-                                                Text(info.label, style = MaterialTheme.typography.titleSmall, color = TvColors.text)
-                                                Text(info.name, style = MaterialTheme.typography.labelSmall, color = TvColors.textDim)
-                                                Text(
-                                                    when {
-                                                        !info.ready -> "未就绪"
-                                                        info.needsProxy -> "需要代理"
-                                                        info.signedIn -> "已登录"
-                                                        info.needsLogin -> "需要登录"
-                                                        else -> "免登录"
-                                                    },
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = if (info.signedIn) TvColors.ok else TvColors.textFaint,
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
+                            row.forEach { group ->
+                                ModeGroupTile(
+                                    vm = vm,
+                                    group = group,
+                                    requester = requesters.getValue(group),
+                                    subPillHeight = subPillHeight,
+                                    onPick = ::pick,
+                                )
                             }
                         }
                     }
@@ -328,7 +341,7 @@ private fun ModePickerOverlay(vm: AppViewModel) {
             }
         }
     }
-    if (isTv) LaunchedEffect(targetMode) {
+    if (isTv) LaunchedEffect(targetGroup) {
         if (targetFocus != null) {
             repeat(3) {
                 withFrameNanos { }
@@ -338,6 +351,146 @@ private fun ModePickerOverlay(vm: AppViewModel) {
         if (fallbackFocus != null && fallbackFocus !== targetFocus) {
             withFrameNanos { }
             runCatching { fallbackFocus.requestFocus() }
+        }
+    }
+}
+
+@Composable
+private fun ModeGroupTile(
+    vm: AppViewModel,
+    group: ModeGroup,
+    requester: FocusRequester,
+    subPillHeight: Dp,
+    onPick: (Mode) -> Unit,
+) {
+    val hidden = vm.hiddenModes
+    val allGroupModes = group.modes(vm.modes)
+    val visibleModes = group.visibleModes(hidden, vm.modes).ifEmpty { allGroupModes }
+    val isMulti = visibleModes.size > 1
+    val primary = vm.primaryMode(group)
+    val sibling = group.siblingOf(primary, hidden, vm.modes)
+    val primaryInfo = vm.modeInfo(primary)
+    val apiBaseUrl = vm.client?.endpoint?.apiBaseUrl
+    val accent = accentOf(primary, primaryInfo)
+    val isActiveGroup = vm.mode in visibleModes
+    Column(
+        modifier = Modifier.width(MODE_PICKER_CARD_WIDTH),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        CompositionLocalProvider(LocalAccent provides accent) {
+            TvSurface(
+                onClick = { onPick(primary) },
+                modifier = Modifier
+                    .size(width = MODE_PICKER_CARD_WIDTH, height = MODE_PICKER_CARD_HEIGHT)
+                    .focusRequester(requester),
+                shape = RoundedCornerShape(16.dp),
+                container = if (isActiveGroup) accent.copy(alpha = 0.18f) else TvColors.surface,
+            ) {
+                Column(Modifier.fillMaxSize().padding(12.dp), verticalArrangement = Arrangement.SpaceBetween) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        if (sibling != null) {
+                            val siblingInfo = vm.modeInfo(sibling)
+                            Box(Modifier.size(44.dp)) {
+                                ModeIcon(
+                                    mode = primary,
+                                    info = primaryInfo,
+                                    apiBaseUrl = apiBaseUrl,
+                                    modifier = Modifier.size(40.dp).align(Alignment.TopStart),
+                                )
+                                Box(
+                                    Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .size(20.dp)
+                                        .background(TvColors.ground, RoundedCornerShape(6.dp))
+                                        .padding(1.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    ModeIcon(
+                                        mode = sibling,
+                                        info = siblingInfo,
+                                        apiBaseUrl = apiBaseUrl,
+                                        modifier = Modifier.size(18.dp).clip(RoundedCornerShape(5.dp)),
+                                    )
+                                }
+                            }
+                        } else {
+                            ModeIcon(
+                                mode = primary,
+                                info = primaryInfo,
+                                apiBaseUrl = apiBaseUrl,
+                                modifier = Modifier.size(40.dp),
+                            )
+                        }
+                        if (isActiveGroup) {
+                            Box(Modifier.size(8.dp).background(accent, CircleShape))
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = if (isMulti) group.title else primaryInfo.label,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = TvColors.text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = if (isMulti) "${primaryInfo.label} · ${primaryInfo.name}" else primaryInfo.name,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TvColors.textDim,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = modeStatusText(primaryInfo),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (primaryInfo.signedIn) TvColors.ok else TvColors.textFaint,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
+        if (isMulti) {
+            Spacer(Modifier.height(MODE_PICKER_SUB_PILL_GAP))
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(if (visibleModes.size > 2) 4.dp else MODE_PICKER_SUB_PILL_GAP),
+            ) {
+                visibleModes.forEach { m ->
+                    val subInfo = vm.modeInfo(m)
+                    val subAccent = accentOf(m, subInfo)
+                    val selected = m == primary
+                    CompositionLocalProvider(LocalAccent provides subAccent) {
+                        TvSurface(
+                            onClick = { onPick(m) },
+                            modifier = Modifier.weight(1f).height(subPillHeight),
+                            shape = RoundedCornerShape(10.dp),
+                            container = if (selected) subAccent.copy(alpha = 0.28f) else TvColors.surfaceHigh,
+                            focusedContainer = if (selected) subAccent.copy(alpha = 0.5f) else TvColors.focusFill,
+                        ) {
+                            Box(
+                                Modifier.fillMaxSize().padding(horizontal = if (visibleModes.size > 2) 2.dp else 4.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = subInfo.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (selected) TvColors.text else TvColors.textDim,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            Spacer(Modifier.height(MODE_PICKER_SUB_PILL_GAP + subPillHeight))
         }
     }
 }
@@ -512,7 +665,7 @@ fun ErrorPane(vm: AppViewModel, error: dev.margbug.mydouyin.tv.core.ErrorDetail,
     val webLogin = !isTv && WebLoginSite.forMode(vm.mode) != null
     val loginLabel = when {
         webLogin -> "网页登录"
-        !modeSupportsQrLogin(vm.mode) -> "登录 ${vm.modeInfo(vm.mode).label}"
+        !modeSupportsQrLogin(vm.mode, vm.modeInfo(vm.mode)) -> "登录 ${vm.modeInfo(vm.mode).label}"
         else -> "扫码登录"
     }
     val (label, action) = when (error.action) {
