@@ -118,7 +118,8 @@ type Video struct {
 	AuthorHandle     string // uniqueId / @handle (TikTok profile fallback)
 	AuthorFollow     int    // 0: not following, 1: following, 2: mutual
 	Size             int64
-	PlayURL          string // carries audio; the bit_rate gears named adapt_* are video-only
+	PlayURL          string   // carries audio; the bit_rate gears named adapt_* are video-only
+	PlayBackupURLs   []string // backup HTTP(S) CDN addresses for PlayURL, tried on preflight failure
 	W, H             int
 	Duration         time.Duration
 	Likes, Comments  int
@@ -145,8 +146,8 @@ type Video struct {
 
 	Mentions []Mention // the @某人 in Desc that Douyin names, each with their sec_uid
 
-	Chapters []Chapter // the 章节 Douyin marks on the progress bar, by time; nil for most videos
-	Thumbs   *Thumbs   // the frames shown over the progress bar where the pointer is, if Douyin gave them
+	Chapters []Chapter     // the 章节 Douyin marks on the progress bar, by time; nil for most videos
+	Thumbs   *media.Frames // the frames shown over the progress bar where the pointer is, if Douyin gave them (big_thumbs)
 
 	Loudness media.LoudnessMeta // the integrated loudness and peak the service measured, if it gave them
 }
@@ -156,34 +157,6 @@ type Video struct {
 type Chapter struct {
 	At    time.Duration
 	Title string
-}
-
-// Thumbs is video.big_thumbs: small frames of the video every Interval,
-// laid out Cols×Rows to a sheet, the sheets at URLs in order. Read on
-// 2026-12-07: a 5:57 video had 119 frames of 136×240 every 3.003 s on 5
-// sheets of 5×5.
-type Thumbs struct {
-	URLs       []string
-	N          int // frames in all
-	Cols, Rows int // frames across and down a sheet
-	W, H       int // a frame's pixels
-	Interval   time.Duration
-}
-
-// At is where the frame for t is: the sheet's address and the frame's
-// box in it, in the sheet's pixels. ok is false where there is none.
-func (t *Thumbs) At(d time.Duration) (url string, x, y, w, h int, ok bool) {
-	if t == nil || t.N <= 0 || t.Cols <= 0 || t.Rows <= 0 || t.Interval <= 0 || t.W <= 0 || t.H <= 0 {
-		return "", 0, 0, 0, 0, false
-	}
-	i := min(max(int(d/t.Interval), 0), t.N-1)
-	per := t.Cols * t.Rows
-	sheet := i / per
-	if sheet >= len(t.URLs) || t.URLs[sheet] == "" {
-		return "", 0, 0, 0, 0, false
-	}
-	k := i % per
-	return t.URLs[sheet], k % t.Cols * t.W, k / t.Cols * t.H, t.W, t.H, true
 }
 
 // ChapterAt is the chapter playing at t: the last one starting at or before
@@ -210,8 +183,15 @@ func (v Video) HasLivePhoto() bool {
 	return v.IsAlbum() && slices.ContainsFunc(v.Album.Photos, Photo.IsLive)
 }
 
-// PageURL is v's page on www.douyin.com: /note/ for a 图文 post, /video/ else.
+// PageURL is v's page on Douyin: live.douyin.com for a live room,
+// www.douyin.com/note/ for a 图文 post, /video/ else.
 func (v Video) PageURL() string {
+	if v.Live != nil {
+		if v.Live.WebRID == "" {
+			return ""
+		}
+		return "https://live.douyin.com/" + v.Live.WebRID
+	}
 	if v.IsAlbum() {
 		return "https://www.douyin.com/note/" + v.ID
 	}
@@ -284,9 +264,10 @@ type SubtitleTrack struct {
 // because Douyin only serves UHD gears in H.265, and only on a machine that
 // decodes HEVC (#127).
 type Quality struct {
-	Name string
-	URL  string
-	Size int64
+	Name       string
+	URL        string
+	Size       int64
+	BackupURLs []string
 }
 
 // login holds the formatted cookie header and tokens extracted from cookies.json.
@@ -350,6 +331,7 @@ type Live struct {
 	Ended          bool
 	Streams        []LiveStream // finest first
 	Viewers        string       // as Douyin says it, 41 or 1.2万
+	FetchedAt      time.Time    // when the stream URLs were parsed or refreshed
 }
 
 type rawStreamURL struct {
@@ -715,7 +697,8 @@ func decodeRoom(raw []byte, onAir bool) (v Video, ok bool) {
 		AuthorUID: r.Owner.ID, AuthorFollow: r.Owner.Follow.Status,
 		Cover: r.Cover.first(), Poster: r.Cover.first(), Avatar: r.Owner.Avatar.first(), Qualities: qualities,
 		Live: &Live{RoomID: r.ID, WebRID: r.Owner.WebRID, OwnerID: r.Owner.ID,
-			HLS: hls, H264HLS: h264, DefaultQuality: defaultQuality, Streams: streams, Viewers: r.Stats.Viewers}}, true
+			HLS: hls, H264HLS: h264, DefaultQuality: defaultQuality, Streams: streams, Viewers: r.Stats.Viewers,
+			FetchedAt: time.Now()}}, true
 }
 
 func liveH264(streamData string) string {
@@ -1146,12 +1129,31 @@ func playURL(top addr, gears []struct {
 	}
 	for _, cl := range qualityClasses {
 		if a, ok := h264ByClass[cl.name]; ok {
-			qs = append(qs, Quality{cl.name, find(a), a.Size})
+			pu := find(a)
+			qs = append(qs, Quality{Name: cl.name, URL: pu, Size: a.Size, BackupURLs: playBackupURLs(a, pu)})
 		} else if a, ok := h265ByClass[cl.name]; ok {
-			qs = append(qs, Quality{cl.name, find(a), a.Size})
+			pu := find(a)
+			qs = append(qs, Quality{Name: cl.name, URL: pu, Size: a.Size, BackupURLs: playBackupURLs(a, pu)})
 		}
 	}
 	return find(best), best, qs
+}
+
+func playBackupURLs(a addr, primary string) []string {
+	var out []string
+	seen := map[string]bool{strings.TrimSpace(primary): true}
+	for _, raw := range a.URLs {
+		u := strings.TrimSpace(raw)
+		if u == "" || seen[u] {
+			continue
+		}
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			continue
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	return out
 }
 
 type aweme struct {
@@ -1209,16 +1211,7 @@ type aweme struct {
 			Format string
 			Addr   addr `json:"play_addr"`
 		} `json:"bit_rate"`
-		Thumbs []struct {
-			N        int      `json:"img_num"`
-			URL      string   `json:"img_url"`
-			URLs     []string `json:"img_urls"` // one a sheet
-			Cols     int      `json:"img_x_len"`
-			Rows     int      `json:"img_y_len"`
-			W        int      `json:"img_x_size"`
-			H        int      `json:"img_y_size"`
-			Interval float64  `json:"interval"` // s
-		} `json:"big_thumbs"`
+		Thumbs []media.BigThumb `json:"big_thumbs"` // read 2026-12-07: a 5:57 video had 119 frames of 136×240 every 3.003 s on 5 sheets of 5×5
 	}
 	Mix *struct {
 		ID     string `json:"mix_id"`
@@ -1248,30 +1241,6 @@ type aweme struct {
 		Desc      string `json:"desc"`
 		Timestamp int64  `json:"timestamp"` // ms from the start
 	} `json:"chapter_list"` // null on a video without chapters (2026-12-07)
-}
-
-// maxThumbSheet is the most pixels a side of a big_thumbs sheet may have;
-// Douyin's are 680×1200 (2026-12-07).
-const maxThumbSheet = 4096
-
-// thumbs is a's big_thumbs, nil if it has none or they make no sense.
-func (a aweme) thumbs() *Thumbs {
-	if len(a.Video.Thumbs) == 0 {
-		return nil
-	}
-	b := a.Video.Thumbs[0]
-	urls := b.URLs
-	if len(urls) == 0 && b.URL != "" {
-		urls = []string{b.URL}
-	}
-	t := &Thumbs{URLs: urls, N: b.N, Cols: b.Cols, Rows: b.Rows, W: b.W, H: b.H,
-		Interval: time.Duration(b.Interval * float64(time.Second))}
-	// A sheet is decoded whole for its frames: one past maxThumbSheet a side
-	// is not a sprite sheet worth its pixels.
-	if _, _, _, _, _, ok := t.At(0); !ok || b.Cols*b.W > maxThumbSheet || b.Rows*b.H > maxThumbSheet {
-		return nil
-	}
-	return t
 }
 
 // chapters is a's chapter_list in order of time, the untitled left out.
@@ -1371,7 +1340,7 @@ func videos(list []aweme) []Video {
 			Cover: a.Video.Cover.first(), Poster: firstNonEmpty(a.Video.Origin.first(), a.Video.Cover.first()), WideCover: a.Video.Wide.first(),
 			Avatar: a.Author.Avatar.first(), Created: time.Unix(a.Created, 0),
 			Liked: a.Digged == 1, Saved: a.Saved == 1, Recommended: a.Recommended == 2, Pinned: a.Top == 1, CommentSearch: a.commentSearchPrompt(),
-			Mentions: a.mentions(), Chapters: a.chapters(), Thumbs: a.thumbs()}
+			Mentions: a.mentions(), Chapters: a.chapters(), Thumbs: media.BigThumbFrames(a.Video.Thumbs)}
 		if album := a.album(); album != nil {
 			first := album.Photos[0]
 			v.Album, v.W, v.H = album, first.W, first.H
@@ -1383,7 +1352,7 @@ func videos(list []aweme) []Video {
 		if play == "" {
 			continue
 		}
-		v.PlayURL, v.W, v.H, v.Size, v.Qualities = play, pa.W, pa.H, pa.Size, qs
+		v.PlayURL, v.PlayBackupURLs, v.W, v.H, v.Size, v.Qualities = play, playBackupURLs(pa, play), pa.W, pa.H, pa.Size, qs
 		v.Duration = time.Duration(a.Video.Duration) * time.Millisecond
 		v.Loudness = parseVideoMetaLoudness(a.Video.Meta)
 		out = append(out, v)

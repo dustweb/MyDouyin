@@ -25,21 +25,31 @@ const (
 	fqRequestTimeout   = 20 * time.Second
 	fqShelfSyncTimeout = 90 * time.Second
 	fqImageMaxBytes    = 8 << 20
-	fqPageSize       = 20
-	fqRecentLimit    = 100
+	fqPageSize         = 20
+	fqRecentLimit      = 100
 
-	fqDefaultFontSize      = 18
-	fqMinFontSize          = 13
-	fqMaxFontSize          = 32
-	fqDefaultLineHeightPct = 175
-	fqMinLineHeightPct     = 130
-	fqMaxLineHeightPct     = 240
-	fqDefaultPageWidth     = 760
-	fqMinPageWidth         = 520
-	fqMaxPageWidth         = 1800
-	fqDefaultPaperTheme    = "follow"
-	fqDefaultPageMode      = "scroll"
-	fqMaxCacheLimitMB      = 2048
+	fqDefaultFontSize       = 18
+	fqMinFontSize           = 13
+	fqMaxFontSize           = 32
+	fqDefaultLineHeightPct  = 175
+	fqMinLineHeightPct      = 130
+	fqMaxLineHeightPct      = 240
+	fqDefaultPageWidth      = 760
+	fqMinPageWidth          = 520
+	fqMaxPageWidth          = 1800
+	fqDefaultPaperTheme     = "follow"
+	fqPageModeScroll        = "scroll"
+	fqPageModePaged         = "paged"
+	fqPageModeDouble        = "double"
+	fqDefaultPageMode       = fqPageModeScroll
+	fqSpineCrease           = "crease"
+	fqSpineLine             = "line"
+	fqSpineNone             = "none"
+	fqDefaultSpineStyle     = fqSpineCrease
+	fqCommentsLayoutModal   = "modal"
+	fqCommentsLayoutDocked  = "docked"
+	fqDefaultCommentsLayout = fqCommentsLayoutModal
+	fqMaxCacheLimitMB       = 2048
 )
 
 var fqPaperThemes = []struct{ value, label string }{
@@ -51,8 +61,15 @@ var fqPaperThemes = []struct{ value, label string }{
 }
 
 var fqPageModes = []struct{ value, label string }{
-	{"scroll", "滚动"},
-	{"paged", "翻页"},
+	{fqPageModeScroll, "滚动"},
+	{fqPageModePaged, "翻页"},
+	{fqPageModeDouble, "双页"},
+}
+
+var fqSpineStyles = []struct{ value, label string }{
+	{fqSpineCrease, "书脊"},
+	{fqSpineLine, "细线"},
+	{fqSpineNone, "无界"},
 }
 
 var fqCachePresetsMB = []int{0, 50, 100, 200, 500, 1024, 2048}
@@ -89,10 +106,40 @@ func normalizeFQPaperTheme(s string) string {
 
 func normalizeFQPageMode(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
-	case "paged", "scroll":
+	case fqPageModeScroll, fqPageModePaged, fqPageModeDouble:
 		return strings.ToLower(strings.TrimSpace(s))
+	case "single":
+		return fqPageModePaged
 	default:
 		return fqDefaultPageMode
+	}
+}
+
+func isFQPagedMode(mode string) bool {
+	return mode == fqPageModePaged || mode == fqPageModeDouble
+}
+
+func normalizeFQSpineStyle(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case fqSpineLine:
+		return fqSpineLine
+	case fqSpineNone:
+		return fqSpineNone
+	case fqSpineCrease:
+		return fqSpineCrease
+	default:
+		return fqDefaultSpineStyle
+	}
+}
+
+func normalizeFQCommentsLayout(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case fqCommentsLayoutDocked:
+		return fqCommentsLayoutDocked
+	case fqCommentsLayoutModal:
+		return fqCommentsLayoutModal
+	default:
+		return fqDefaultCommentsLayout
 	}
 }
 
@@ -108,6 +155,58 @@ func (a *app) fqLineHeightFloat() float32 {
 func (a *app) fqPageWidthValue() int     { return clampFQPageWidth(a.fqPageWidth) }
 func (a *app) fqPaperThemeValue() string { return normalizeFQPaperTheme(a.fqPaperTheme) }
 func (a *app) fqPageModeValue() string   { return normalizeFQPageMode(a.fqPageMode) }
+func (a *app) fqIsPagedMode() bool       { return isFQPagedMode(a.fqPageModeValue()) }
+
+func (a *app) fqSpineStyleValue() string {
+	return normalizeFQSpineStyle(a.fqSpineStyle)
+}
+
+func (a *app) fqSetSpineStyle(style string) {
+	norm := normalizeFQSpineStyle(style)
+	if a.fqSpineStyleValue() == norm {
+		return
+	}
+	a.fqSpineStyle = norm
+	a.saveSettings()
+}
+
+func (a *app) fqCommentsLayoutValue() string {
+	return normalizeFQCommentsLayout(a.settingsSave.fqCommentsLayout)
+}
+
+func (a *app) fqSetCommentsLayout(layout string) {
+	norm := normalizeFQCommentsLayout(layout)
+	if a.fqCommentsLayoutValue() == norm {
+		return
+	}
+	a.settingsSave.fqCommentsLayout = norm
+	a.saveSettings()
+}
+
+func (a *app) fqSyncParaBubbles(f *fqApp) {
+	if f == nil || f.paraBubblesInit {
+		return
+	}
+	f.paraBubblesOff = f.paraBubblesOff || a.settingsSave.fqParaBubblesOff
+	f.paraBubblesInit = true
+}
+
+func (a *app) fqParaBubblesOffValue() bool {
+	if a.fq != nil {
+		a.fqSyncParaBubbles(a.fq)
+		return a.fq.paraBubblesOff
+	}
+	return a.settingsSave.fqParaBubblesOff
+}
+
+func (a *app) fqSetParaBubblesOff(off bool) {
+	a.settingsSave.fqParaBubblesOff = off
+	if a.fq != nil {
+		a.fq.paraBubblesOff = off
+		a.fq.paraBubblesInit = true
+	}
+	a.saveSettings()
+}
 
 func (a *app) fqCacheLimitMBValue() int {
 	if !a.fqCacheLimitSet {
@@ -674,14 +773,15 @@ type fqApp struct {
 	rank *fqRankState
 
 	// Wave 3 sub-states (types defined in fq_seams.go and owned by fq_reader.go / fq_auth.go / fq_hg_link.go)
-	reader         fqReaderState
-	authUI         fqAuthUIState
-	hgLink         fqHGLinkState
-	tts            fqTTSState
-	shelfSync      fqShelfSyncState
-	progressSync   fqProgressSyncState
+	reader                fqReaderState
+	authUI                fqAuthUIState
+	hgLink                fqHGLinkState
+	tts                   fqTTSState
+	shelfSync             fqShelfSyncState
+	progressSync          fqProgressSyncState
 	batch                 fqBatchState
 	paraBubblesOff        bool
+	paraBubblesInit       bool
 	shelfScoreEnriching   bool
 	shelfScoreEnrichTried map[string]bool
 }

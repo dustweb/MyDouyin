@@ -1097,7 +1097,7 @@ func TestPluginDongpianHubSearchResumeSplitCompanionCLIAndEnglishUI(t *testing.T
 	fixtures := []string{
 		"大家都在看", "实时热播剧集与国漫", "凡人修仙传", "漫长的季节", "更新至65集", "全12集",
 		"2020 · 中国大陆 · 动画", "2023 · 中国大陆 · 悬疑", "2024 · 中国大陆", "2026 · 中国大陆",
-		"正片 · 01:15", "2020 · 中国大陆 · 更新至65集", "钱文青", "伍镇焯",
+		"正片 · 01:15", "第8集 · 01:15", "2020 · 中国大陆 · 更新至65集", "钱文青", "伍镇焯",
 		"三体动画精选", "全集", "小苦瓜勇闯东北", "全80集",
 		"周一", "周一更新档", "仙逆", "更新至76集", "周五", "周五黄金档", "吞噬星空", "更新至160集",
 		"第一季", "第二季", "1080P-官方S", "专享4K-Y", "魔都资源", "正片",
@@ -1543,14 +1543,39 @@ func TestPluginPlayerForwardsMediaClientAndAutoFailsOverOnBrokenCDN(t *testing.T
 	if p.player == nil || p.player.pl.vp == nil {
 		t.Fatalf("expected auto-failover to open backup line, errMsg=%q", p.player.errMsg)
 	}
+	a.pluginSelectLine(p, p.player, plugin.LineOption{
+		ID:         "l_md",
+		ProviderID: "mdzy",
+		Label:      "魔都资源",
+		URL:        "https://play.example.com/index.m3u8",
+		URLKind:    "m3u8",
+	})
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if !p.player.loading && p.player.stream.ProviderID == "mdzy" {
+			break
+		}
+		select {
+		case fn := <-a.posted:
+			fn()
+		case <-time.After(8 * time.Millisecond):
+		}
+	}
+	if p.player.loading || p.player.stream.ProviderID != "mdzy" {
+		t.Fatalf("expected manual line switch to mdzy, got loading=%v prov=%q", p.player.loading, p.player.stream.ProviderID)
+	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(openedURLs) < 2 {
-		t.Fatalf("openedURLs = %v, want primary failure followed by backup line", openedURLs)
+	if len(openedURLs) < 3 {
+		t.Fatalf("openedURLs = %v, want primary failure, backup line, and manual line switch", openedURLs)
 	}
 	for i, o := range openedOpts {
 		if o.Client != dp.MediaClient() {
 			t.Fatalf("call %d StreamOptions.Client = %p, want dp.MediaClient() %p", i, o.Client, dp.MediaClient())
+		}
+		if !o.FilterAds {
+			t.Fatalf("call %d StreamOptions.FilterAds = false, want true", i)
 		}
 	}
 }
@@ -2390,5 +2415,54 @@ func TestPluginPlayerLiveAudioRadioStageAndTransportBar(t *testing.T) {
 	tt.Frame()
 	if !pl.paused || !tt.HasText("已暂停") {
 		t.Fatalf("expected paused radio stage to show 已暂停; paused=%v texts=%q", pl.paused, tt.Texts())
+	}
+
+	// Returning to radio home renders radio-specific copy, recent-listen rail, and procedural monogram cover.
+	a.pluginPopFor(p)
+	p.homeLoaded = true
+	p.homeSections = []plugin.FeedSection{{
+		ID:    "cn_hot",
+		Title: "华语热门电台",
+		Cards: []plugin.CatalogCard{card},
+	}}
+	tt.Frame()
+	if !tt.HasText("全球直播电台精选与最近收听") || !tt.HasText("最近收听") || !tt.HasText("CNR-1") {
+		t.Fatalf("radio home missing radio copy or procedural cover monogram; texts=%q", tt.Texts())
+	}
+}
+
+func TestRadioCoverMonogramAndDomesticClientRouting(t *testing.T) {
+	t.Parallel()
+	monoCases := [][2]string{
+		{"CNR-1 中国之声", "CNR-1"},
+		{"CCTV-13 新闻（伴音）", "CCTV"},
+		{"NHK WORLD RADIO", "NHK"},
+		{"BBC World Service", "BBC"},
+		{"RTHK Radio-1", "RTHK"},
+		{"怀集音乐之声", "怀集"},
+		{"第一财经", "第一"},
+		{"WKDM 纽约华语广播", "WKDM"},
+		{"891线上音乐台", "891"},
+	}
+	for _, tc := range monoCases {
+		if got := radioCoverMonogram(tc[0]); got != tc[1] {
+			t.Errorf("radioCoverMonogram(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+	}
+
+	if !isDomesticRadioHost("http://lhttp.qtfm.cn/live/15318317/64k.mp3") || !isDomesticRadioHost("https://piccpndali.v.myalicdn.com/audio/cctv4_2.m3u8") {
+		t.Fatal("expected domestic Chinese radio CDNs to match isDomesticRadioHost")
+	}
+	if isDomesticRadioHost("https://stream.live.vc.bbcmedia.co.uk/bbc_world_service") || isDomesticRadioHost("http://127.0.0.1:8080/live.mp3") {
+		t.Fatal("international or loopback host should not match isDomesticRadioHost")
+	}
+	proxyCl := &http.Client{}
+	cnOrder := pluginLiveStreamClients("http://lhttp.qtfm.cn/live/15318317/64k.mp3", proxyCl)
+	if len(cnOrder) != 2 || cnOrder[0] != pluginDirectMediaClient() || cnOrder[1] != proxyCl {
+		t.Fatalf("domestic client order = %v, want [direct, proxy]", cnOrder)
+	}
+	intlOrder := pluginLiveStreamClients("https://stream.live.vc.bbcmedia.co.uk/bbc_world_service", proxyCl)
+	if len(intlOrder) != 2 || intlOrder[0] != proxyCl || intlOrder[1] != pluginDirectMediaClient() {
+		t.Fatalf("international client order = %v, want [proxy, direct]", intlOrder)
 	}
 }

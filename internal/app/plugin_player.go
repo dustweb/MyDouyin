@@ -7,10 +7,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -27,7 +31,91 @@ const (
 	pluginPlayerFirstEpisodeBatch = 48
 	pluginPlayerSaveEvery         = 5 * time.Second
 	pluginResolvedLineTTL         = 50 * time.Second
+	pluginLiveOpenAttemptTimeout  = 12 * time.Second
 )
+
+var (
+	pluginDirectClientOnce sync.Once
+	pluginDirectClientInst *http.Client
+)
+
+func pluginDirectMediaClient() *http.Client {
+	pluginDirectClientOnce.Do(func() {
+		tr := &http.Transport{
+			Proxy: nil,
+			DialContext: (&net.Dialer{
+				Timeout:   2500 * time.Millisecond,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ResponseHeaderTimeout: 5 * time.Second,
+			MaxIdleConns:          32,
+			MaxIdleConnsPerHost:   16,
+			IdleConnTimeout:       60 * time.Second,
+		}
+		pluginDirectClientInst = &http.Client{Transport: tr}
+	})
+	return pluginDirectClientInst
+}
+
+func pluginURLHost(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(u.Hostname()))
+}
+
+func isLoopbackURLHost(host string) bool {
+	if host == "" || host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func isDomesticRadioHost(rawURL string) bool {
+	host := pluginURLHost(rawURL)
+	if host == "" || isLoopbackURLHost(host) {
+		return false
+	}
+	if host == "cn" || strings.HasSuffix(host, ".cn") {
+		return true
+	}
+	for _, suf := range []string{
+		"qingting.fm",
+		"myalicdn.com",
+		"hndt.com",
+		"xmcdn.com",
+		"ximalaya.com",
+		"fm891.net",
+		"alicdn.com",
+	} {
+		if host == suf || strings.HasSuffix(host, "."+suf) {
+			return true
+		}
+	}
+	return false
+}
+
+func pluginLiveStreamClients(rawURL string, base *http.Client) []*http.Client {
+	host := pluginURLHost(rawURL)
+	if isLoopbackURLHost(host) {
+		return []*http.Client{base}
+	}
+	direct := pluginDirectMediaClient()
+	if isDomesticRadioHost(rawURL) {
+		if base != nil && base != direct {
+			return []*http.Client{direct, base}
+		}
+		return []*http.Client{direct}
+	}
+	if base != nil && base != direct {
+		return []*http.Client{base, direct}
+	}
+	return []*http.Client{base, direct}
+}
 
 var pluginPlayerSpeeds = []float64{2, 1.5, 1.25, 1, 0.75, 0.5}
 
@@ -62,21 +150,21 @@ type pluginPlayer struct {
 	failedLines      map[string]bool
 	autoRetried      bool
 	pl               players
-	loading     bool
-	status      string
-	cancel      context.CancelFunc
-	loadGen     int
-	errMsg      string
-	paused      bool
-	resume      time.Duration
-	lastAt      time.Duration
-	knownDur    time.Duration
-	seekTo      time.Duration
-	seeking     bool
-	seekWait    seekWait
-	finished    bool
-	dragging    bool
-	dragAt      float32
+	loading          bool
+	status           string
+	cancel           context.CancelFunc
+	loadGen          int
+	errMsg           string
+	paused           bool
+	resume           time.Duration
+	lastAt           time.Duration
+	knownDur         time.Duration
+	seekTo           time.Duration
+	seeking          bool
+	seekWait         seekWait
+	finished         bool
+	dragging         bool
+	dragAt           float32
 
 	hud            hgStageHUD
 	lineOpen       bool
@@ -106,30 +194,38 @@ type pluginAudioPlayer struct {
 	m *media.Music
 }
 
-func (p *pluginAudioPlayer) Play()                       { p.m.Play() }
-func (p *pluginAudioPlayer) Pause()                      { p.m.Pause() }
-func (p *pluginAudioPlayer) Playing() bool               { return p.m.Playing() }
-func (p *pluginAudioPlayer) Close()                      { p.m.Close() }
-func (p *pluginAudioPlayer) Err() error                  { return p.m.Err() }
-func (p *pluginAudioPlayer) Size() (int, int)            { return 0, 0 }
-func (p *pluginAudioPlayer) Position() time.Duration     { return p.m.Position() }
-func (p *pluginAudioPlayer) Duration() time.Duration     { return p.m.Duration() }
-func (p *pluginAudioPlayer) Seeking() bool               { return false }
-func (p *pluginAudioPlayer) Seek(d time.Duration)        { p.m.Seek(d) }
-func (p *pluginAudioPlayer) SetVolume(v float64)         { p.m.SetVolume(v) }
-func (p *pluginAudioPlayer) SetMuted(muted bool)         { p.m.SetMuted(muted) }
-func (p *pluginAudioPlayer) SetSpeed(rate float64)       { p.m.SetSpeed(rate) }
-func (p *pluginAudioPlayer) SetLoudnessNorm(on bool)     { p.m.SetLoudnessNorm(on) }
-func (p *pluginAudioPlayer) Ended() bool                 { return p.m.Ended() }
+func (p *pluginAudioPlayer) Play()                   { p.m.Play() }
+func (p *pluginAudioPlayer) Pause()                  { p.m.Pause() }
+func (p *pluginAudioPlayer) Playing() bool           { return p.m.Playing() }
+func (p *pluginAudioPlayer) Close()                  { p.m.Close() }
+func (p *pluginAudioPlayer) Err() error              { return p.m.Err() }
+func (p *pluginAudioPlayer) Size() (int, int)        { return 0, 0 }
+func (p *pluginAudioPlayer) Position() time.Duration { return p.m.Position() }
+func (p *pluginAudioPlayer) Duration() time.Duration { return p.m.Duration() }
+func (p *pluginAudioPlayer) Seeking() bool           { return false }
+func (p *pluginAudioPlayer) Seek(d time.Duration)    { p.m.Seek(d) }
+func (p *pluginAudioPlayer) SetVolume(v float64)     { p.m.SetVolume(v) }
+func (p *pluginAudioPlayer) SetMuted(muted bool)     { p.m.SetMuted(muted) }
+func (p *pluginAudioPlayer) SetSpeed(rate float64)   { p.m.SetSpeed(rate) }
+func (p *pluginAudioPlayer) SetLoudnessNorm(on bool) { p.m.SetLoudnessNorm(on) }
+func (p *pluginAudioPlayer) Ended() bool             { return p.m.Ended() }
 
 func isPluginAudioPlayer(vp videoPlayer) bool {
 	_, ok := vp.(*pluginAudioPlayer)
 	return ok
 }
 
-func openPluginAudioPlayers(ctx context.Context, rawURL string, opts media.StreamOptions) (players, error) {
+func openPluginAudioPlayers(ctx context.Context, rawURL string, live bool, opts media.StreamOptions) (players, error) {
 	opts.LoudnessNorm = loudnessNormNow.Load()
-	m, err := media.OpenAudio(ctx, rawURL, opts)
+	var (
+		m   *media.Music
+		err error
+	)
+	if live {
+		m, err = media.OpenLiveAudio(ctx, rawURL, opts)
+	} else {
+		m, err = media.OpenAudio(ctx, rawURL, opts)
+	}
 	if err != nil {
 		return players{}, err
 	}
@@ -153,17 +249,49 @@ func (a *app) openPluginResolvedStream(
 	}
 	live := isLive || plugin.IsLiveURLKind(urlKind)
 	audioOnly := plugin.IsAudioURLKind(urlKind) || (live && isAudioCard)
+	if live {
+		var lastErr error
+		for _, cl := range pluginLiveStreamClients(rawURL, opts.Client) {
+			if ctx.Err() != nil {
+				return players{}, ctx.Err()
+			}
+			attemptCtx, attemptCancel := context.WithTimeout(ctx, pluginLiveOpenAttemptTimeout)
+			attemptOpts := opts
+			attemptOpts.Client = cl
+			attemptOpts.FilterAds = false
+			var (
+				pl  players
+				err error
+			)
+			if audioOnly {
+				pl, err = openPluginAudioPlayers(attemptCtx, rawURL, true, attemptOpts)
+				if err != nil && runtime.GOOS != "darwin" && attemptCtx.Err() == nil && ctx.Err() == nil {
+					// Fallback for platforms where IMFSourceReader cannot demux a
+					// redirected live HLS playlist (.m3u8 on Windows).
+					pl, err = openStreamPlayers(attemptCtx, rawURL, attemptOpts, native, false)
+				}
+			} else {
+				pl, err = openStreamPlayers(attemptCtx, rawURL, attemptOpts, native, false)
+			}
+			attemptCancel()
+			if err == nil {
+				return pl, nil
+			}
+			lastErr = err
+		}
+		return players{}, lastErr
+	}
 	if audioOnly {
-		pl, err := openPluginAudioPlayers(ctx, rawURL, opts)
+		pl, err := openPluginAudioPlayers(ctx, rawURL, false, opts)
 		if err == nil || ctx.Err() != nil {
 			return pl, err
 		}
+		if runtime.GOOS == "darwin" {
+			return players{}, err
+		}
 		// Fallback for platforms where media.OpenAudio cannot demux a redirected
 		// playlist (e.g. HLS .m3u8 on Windows IMFSourceReader).
-		return openStreamPlayers(ctx, rawURL, opts, native, !live)
-	}
-	if live {
-		return openStreamPlayers(ctx, rawURL, opts, native, false)
+		return openStreamPlayers(ctx, rawURL, opts, native, true)
 	}
 	return a.openHGStreamDefault(ctx, rawURL, opts, native)
 }
@@ -341,13 +469,6 @@ func (pl *pluginPlayer) lookupCachedLine(key string) (plugin.LineOption, bool) {
 		return plugin.LineOption{}, false
 	}
 	return c.line, true
-}
-
-func (pl *pluginPlayer) stageKey() string {
-	if pl == nil {
-		return ""
-	}
-	return fmt.Sprintf("%s:%s:%s:%s", pl.pluginID, pl.card.ID, pl.currentEpisodeToken(), pl.stream.ProviderID)
 }
 
 func (pl *pluginPlayer) releasePlayer() {
@@ -1311,8 +1432,9 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 			} else {
 				mc := inst.MediaClient()
 				opts := media.StreamOptions{
-					Headers: stream.Headers,
-					Client:  mc,
+					Headers:   stream.Headers,
+					Client:    mc,
+					FilterAds: !stream.IsLiveStream() && !isAudioCard,
 				}
 				mediaPlayers, err = a.openPluginResolvedStream(ctx, stream.StreamURL, stream.URLKind, stream.IsLiveStream(), isAudioCard, opts, native)
 				if err != nil && ctx.Err() == nil && len(stream.Lines) > 0 {
@@ -1324,9 +1446,13 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 					triedURL := strings.TrimSpace(stream.StreamURL)
 					triedProv := strings.TrimSpace(stream.ProviderID)
 					triedLbl := strings.TrimSpace(stream.Label)
+					maxAttempts := 4
+					if stream.IsLiveStream() || isAudioCard {
+						maxAttempts = 6
+					}
 					attempts := 0
 					for _, ln := range stream.Lines {
-						if ctx.Err() != nil || attempts >= 4 {
+						if ctx.Err() != nil || attempts >= maxAttempts {
 							break
 						}
 						if triedProv != "" && strings.EqualFold(strings.TrimSpace(ln.ProviderID), triedProv) && ln.ResolveRequired {
@@ -1362,7 +1488,9 @@ func (a *app) pluginResolveAndPlay(p *pluginApp, pl *pluginPlayer, episodeToken,
 						}
 						candKind := pluginFirstNonEmpty(cand.URLKind, stream.URLKind)
 						candLive := stream.IsLiveStream() || cand.IsLiveStream()
-						candPl, cerr := a.openPluginResolvedStream(ctx, cand.URL, candKind, candLive, isAudioCard, opts, native)
+						candOpts := opts
+						candOpts.FilterAds = !candLive && !isAudioCard
+						candPl, cerr := a.openPluginResolvedStream(ctx, cand.URL, candKind, candLive, isAudioCard, candOpts, native)
 						if cerr == nil {
 							mediaPlayers = candPl
 							err = nil
@@ -1631,7 +1759,7 @@ func (a *app) pluginSelectLine(p *pluginApp, pl *pluginPlayer, line plugin.LineO
 			if rawURL == "" {
 				err = errors.New("未解析到有效视频流地址")
 			} else {
-				mediaPlayers, err = a.openPluginResolvedStream(ctx, rawURL, targetKind, targetLive, isAudioCard, media.StreamOptions{Headers: headers, Client: mc}, native)
+				mediaPlayers, err = a.openPluginResolvedStream(ctx, rawURL, targetKind, targetLive, isAudioCard, media.StreamOptions{Headers: headers, Client: mc, FilterAds: !targetLive && !isAudioCard}, native)
 			}
 		}
 
@@ -1973,7 +2101,7 @@ func (a *app) pluginHandoffFor(p *pluginApp) {
 	}
 	a.extHandoff(extStream{
 		url:   streamURL,
-		opts:  media.StreamOptions{Headers: pl.stream.Headers, Client: mc},
+		opts:  media.StreamOptions{Headers: pl.stream.Headers, Client: mc, FilterAds: !pl.isLive()},
 		title: title,
 		at:    pl.at(),
 	}, func() {
@@ -2448,11 +2576,11 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 		bounds := box.Bounds()
 		now := c.Now()
 		px, py, over := box.PointerPosition()
-		overBar := over && bounds.H > 0 && (py >= bounds.H-72 || a.overVideoRotation(px, py, bounds, rotationVODBottom))
+		overBar := over && bounds.H > 0 && py >= bounds.H-72
 		overOverlay := over && !a.clear && pl.hud.overlayHovered
-		pinned := pl.paused || pl.dragging || pl.loading || pl.errMsg != "" || isAudioStage ||
+		pinned := pl.paused || pl.dragging || pl.errMsg != "" || isAudioStage ||
 			pl.lineOpen || pl.speedOpen || pl.volumeOpen || pl.subtitleOpen || pl.dmSettingsOpen || overBar || overOverlay
-		wantControls, hideIn := pl.hud.want(pl.stageKey(), now, px, py, over, pinned)
+		wantControls, hideIn := pl.hud.want(now, px, py, over, pinned)
 		a.clearStage = true
 		if hideIn > 0 {
 			c.After(hideIn)
@@ -2524,6 +2652,9 @@ func (a *app) pluginStage(c *ui.Context, p *pluginApp, pl *pluginPlayer, attachF
 		}
 
 		a.pluginControls(c, p, pl, pl.currentPos(), dur, bounds.W, alpha, wantControls)
+		if !a.clear && pl.pl.vp != nil {
+			a.miniProgress(c, prefix+"-mini-progress", pl.at, dur, !pl.paused, alpha, pal.accent)
+		}
 	})
 }
 
@@ -2567,7 +2698,7 @@ func (a *app) pluginAudioStageCard(c *ui.Context, p *pluginApp, pl *pluginPlayer
 				if bmp != nil {
 					ui.Image(c, bmp).Fill().Fit(ui.Cover).PassThrough()
 				} else {
-					ui.Icon(c, iconLive).Size(40, 40).TextColor(ui.Hex("#38BDF8")).PassThrough()
+					renderRadioProceduralCover(c, prefix+"-stage-art", card, 84, true)
 				}
 			})
 
@@ -2597,7 +2728,7 @@ func (a *app) pluginAudioStageCard(c *ui.Context, p *pluginApp, pl *pluginPlayer
 			}
 
 			if len(card.Genres) > 0 {
-				ui.Row(c.Key(prefix+"-audio-tags")).Gap(6).Justify(ui.Center).Wrap().PassThrough().Children(func() {
+				ui.Row(c.Key(prefix + "-audio-tags")).Gap(6).Justify(ui.Center).Wrap().PassThrough().Children(func() {
 					for i, g := range card.Genres[:min(3, len(card.Genres))] {
 						ui.Row(c.Key(fmt.Sprintf("%s-audio-tag:%d", prefix, i))).Height(21).PaddingX(8).Radius(6).
 							AlignItems(ui.Center).Background(ui.RGBA(255, 255, 255, 0.09)).PassThrough().Children(func() {
@@ -2745,6 +2876,7 @@ const (
 	pluginPlayerBarSubtitle
 	pluginPlayerBarDanmakuSet
 	pluginPlayerBarClear
+	pluginPlayerBarRotate
 )
 
 const pluginPlayerBarBase = 20 + 32 + 110 + 33 + 32 + 32 + 5*4 + 8
@@ -2771,6 +2903,7 @@ func (a *app) pluginControls(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 		pluginPlayerBarSubtitle:   49,
 		pluginPlayerBarDanmakuSet: onOff(hasDM, float32(34), 0),
 		pluginPlayerBarClear:      73,
+		pluginPlayerBarRotate:     onOff(a.canShowRotateButton(), float32(rotationButtonSize+4), 0),
 	})
 	col := ui.Column(c.Key(prefix+"-controls")).Absolute().Left(0).Right(0).Bottom(0).
 		Opacity(alpha).Translate(0, (1-alpha)*8).
@@ -2858,6 +2991,9 @@ func (a *app) pluginControls(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 				a.toggleTheater()
 			}
 			full := a.fullScreen()
+			if show[pluginPlayerBarRotate] {
+				a.rotateVideoButton(c)
+			}
 			if iconButton(c.Key(prefix+"-full"), onOff(full, iconShrink, iconExpand), 16, white, onOff(full, "退出全屏", "全屏")).Clicked() {
 				a.toggleFullScreen()
 			}
@@ -2865,7 +3001,6 @@ func (a *app) pluginControls(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 				pl.drawerOpen = !pl.drawerOpen
 			}
 		})
-		a.rotateVideoButton(c, rotationVODBottom)
 	})
 }
 
@@ -2938,13 +3073,7 @@ func (a *app) pluginProgress(c *ui.Context, p *pluginApp, pl *pluginPlayer, at, 
 	if hot && dur > 0 && w > 0 {
 		bar.Children(func() {
 			hoverAt := time.Duration(float64(dur) * float64(pointer))
-			tipText := biliClock(hoverAt)
-			const tipW = float32(60)
-			x := max(0, min(w-tipW, w*pointer-tipW/2))
-			ui.Box(c.Key(prefix + "-tip")).Absolute().Bottom(20).Left(x).Width(tipW).Height(24).PaddingX(8).Radius(6).Center().
-				Background(ui.RGBA(0, 0, 0, 0.78)).PassThrough().Children(func() {
-				ui.Text(c, tl(tipText)).FontSize(11.5).FontWeight(600).TextColor(white).SingleLine()
-			})
+			seekTip(c, nil, nil, w, pointer, hoverAt, biliClock(hoverAt)) // plugins give no preview frames
 		})
 	}
 }
@@ -3008,13 +3137,12 @@ func (a *app) pluginSubtitleMenu(c *ui.Context, p *pluginApp, pl *pluginPlayer) 
 			pl.lineOpen, pl.speedOpen, pl.volumeOpen, pl.dmSettingsOpen = false, false, false, false
 		}
 	}
-	key := pl.aiSubKey()
 	barMenu(c, prefix+"-subtitle-menu", btn, &pl.subtitleOpen, 184, func() {
 		if choice(c, "关闭字幕", !a.aiSub.on).Clicked() {
 			pl.subtitleOpen = false
-			a.setAISubEnabled(false, key)
+			a.setAISubEnabled(false)
 		}
-		a.aiSubMenuItems(c, prefix+"-sub", key, func() { pl.subtitleOpen = false }, nil)
+		a.aiSubMenuItems(c, prefix+"-sub", func() { pl.subtitleOpen = false }, nil)
 		a.subtitleSizeRow(c, prefix+"-sub-size")
 	})
 }

@@ -128,6 +128,9 @@ func TestPreferredQualityPlaysDouyinVideosOnly(t *testing.T) {
 }
 
 type fakeDYAPI struct {
+	picksPages   map[int][][]dy.Video
+	picksErr     error
+	picksCalls   []int
 	followPages  [][]dy.Video
 	followErr    error
 	followLive   []dy.Video
@@ -168,6 +171,11 @@ func slicePager(pages [][]dy.Video, err error) dy.Pager[dy.Video] {
 		idx++
 		return p, nil
 	}
+}
+
+func (f *fakeDYAPI) Picks(tab int) dy.Pager[dy.Video] {
+	f.picksCalls = append(f.picksCalls, tab)
+	return slicePager(f.picksPages[tab], f.picksErr)
 }
 
 func (f *fakeDYAPI) FollowFeed() dy.Pager[dy.Video] {
@@ -542,6 +550,7 @@ func (f *tracingDYAPI) SearchLive(q string) dy.Pager[dy.Video] {
 	}
 }
 
+func (f *tracingDYAPI) Picks(int) dy.Pager[dy.Video]    { return slicePager(nil, nil) }
 func (f *tracingDYAPI) FollowFeed() dy.Pager[dy.Video]  { return slicePager(nil, nil) }
 func (f *tracingDYAPI) FollowLive() ([]dy.Video, error) { return nil, nil }
 func (f *tracingDYAPI) History() dy.Pager[dy.Video]     { return slicePager(nil, nil) }
@@ -914,5 +923,366 @@ func TestDouyinFollowLivePlayAndHistoryMerge(t *testing.T) {
 	fp2, err := m.Feed(t.Context(), FeedQuery{Channel: "follow"})
 	if err != nil || len(fp2.Items) != 3 || fp2.Items[0].IsLive {
 		t.Fatalf("follow feed should survive FollowLive verify error: %+v, %v", fp2.Items, err)
+	}
+}
+
+// #482: On HEVC-capable devices (Android TV), Douyin game live rooms whose high
+// tiers are HEVC and only 流畅 is H.264 must default to 原画 (not 流畅), match
+// remembered live quality to the nearest tier at or below when absent, and mark
+// the opened tier active whether HLS or FLV answered.
+func TestPlayLiveGameRoomDefaultsToOriginOnHEVCAndNearestQualityFallback(t *testing.T) {
+	oldPrefer := livePreferH264
+	livePreferH264 = func() bool { return false }
+	t.Cleanup(func() { livePreferH264 = oldPrefer })
+
+	flvBytes, err := os.ReadFile(filepath.Join("..", "..", "testdata", "flv", "avc_aac.flv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hitPaths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPaths = append(hitPaths, r.URL.Path)
+		switch {
+		case strings.HasSuffix(r.URL.Path, ".flv"):
+			w.Header().Set("Content-Type", "video/x-flv")
+			_, _ = w.Write(flvBytes)
+		case strings.HasSuffix(r.URL.Path, ".m3u8"):
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.ts\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	m := newTestDYMode(t, &fakeDYAPI{}, true)
+	gameRoom := dy.Video{
+		ID: "live:game1", Desc: "LOL 排位", Author: "游戏主播",
+		Live: &dy.Live{
+			RoomID:    "game1",
+			WebRID:    "game1",
+			HLS:       srv.URL + "/hd.m3u8",
+			H264HLS:   srv.URL + "/md_h264.m3u8",
+			FetchedAt: time.Now(),
+			Streams: []dy.LiveStream{
+				{Name: "原画", SDKKey: "origin", URL: srv.URL + "/origin.m3u8", FLV: srv.URL + "/origin.flv", H264: false, Level: 6},
+				{Name: "超清", SDKKey: "hd", URL: srv.URL + "/hd.m3u8", BackupURL: srv.URL + "/hd_bak.m3u8", H264: false, Level: 4},
+				{Name: "流畅", SDKKey: "md", URL: srv.URL + "/md_h264.m3u8", H264: true, Level: 1},
+			},
+		},
+	}
+	m.videos.put(cardID(gameRoom), gameRoom)
+
+	activeOf := func(qs []Quality) string {
+		for _, q := range qs {
+			if q.Active {
+				return q.ID
+			}
+		}
+		return ""
+	}
+
+	// 1. Default quality ("") on HEVC picks 原画 (via FLV -> proxy HLS), NOT 流畅.
+	scope1 := newScope(m.e)
+	t.Cleanup(scope1.release)
+	s1, err := m.Play(t.Context(), scope1, PlayRequest{Source: ModeDouyin, ID: "live:game1"})
+	if err != nil {
+		t.Fatalf("play default live: %v", err)
+	}
+	if active := activeOf(s1.Qualities); active != "原画" {
+		t.Fatalf("default HEVC live active = %q, want 原画 (qualities=%+v)", active, s1.Qualities)
+	}
+	if len(hitPaths) == 0 || hitPaths[0] != "/origin.flv" {
+		t.Fatalf("first live hit = %v, want /origin.flv", hitPaths)
+	}
+
+	// 2. Requesting remembered "蓝光" (missing in room) falls back to nearest tier at or below ("超清").
+	hitPaths = nil
+	scope2 := newScope(m.e)
+	t.Cleanup(scope2.release)
+	s2, err := m.Play(t.Context(), scope2, PlayRequest{Source: ModeDouyin, ID: "live:game1", Quality: "蓝光"})
+	if err != nil {
+		t.Fatalf("play remembered 蓝光: %v", err)
+	}
+	if active := activeOf(s2.Qualities); active != "超清" {
+		t.Fatalf("remembered 蓝光 active = %q, want 超清 (qualities=%+v)", active, s2.Qualities)
+	}
+
+	// 3. On H.264-only platforms, default picks 流畅 (H264HLS).
+	livePreferH264 = func() bool { return true }
+	scope3 := newScope(m.e)
+	t.Cleanup(scope3.release)
+	s3, err := m.Play(t.Context(), scope3, PlayRequest{Source: ModeDouyin, ID: "live:game1"})
+	if err != nil {
+		t.Fatalf("play h264-only live: %v", err)
+	}
+	if active := activeOf(s3.Qualities); active != "流畅" {
+		t.Fatalf("h264-only live active = %q, want 流畅 (qualities=%+v)", active, s3.Qualities)
+	}
+}
+
+// #482: Cached live rooms older than 2 minutes proactively refresh LiveRoom, and
+// a fresh-looking cached room whose signed URLs expired refreshes once on error.
+func TestDouyinLiveRefreshesStaleAndExpiredCachedRooms(t *testing.T) {
+	oldPrefer := livePreferH264
+	livePreferH264 = func() bool { return false }
+	t.Cleanup(func() { livePreferH264 = oldPrefer })
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/fresh") {
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:2,\nseg.ts\n")
+			return
+		}
+		http.Error(w, "expired", http.StatusForbidden)
+	}))
+	t.Cleanup(srv.Close)
+
+	baseNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	freshRoom := dy.Video{
+		ID: "live:r10", Desc: "开播中", Author: "主播",
+		Live: &dy.Live{
+			RoomID: "r10", WebRID: "w10",
+			HLS:       srv.URL + "/fresh.m3u8",
+			FetchedAt: baseNow,
+			Streams:   []dy.LiveStream{{Name: "原画", URL: srv.URL + "/fresh.m3u8"}},
+		},
+	}
+
+	// Case 1: Cached stream older than 2 minutes proactively refreshes LiveRoom.
+	api1 := &fakeDYAPI{liveRooms: map[string]dy.Video{"w10": freshRoom}}
+	m1 := newTestDYMode(t, api1, true)
+	m1.nowFunc = func() time.Time { return baseNow }
+	stale := dy.Video{
+		ID: "live:r10", Desc: "开播中", Author: "主播",
+		Live: &dy.Live{
+			RoomID: "r10", WebRID: "w10",
+			HLS:       srv.URL + "/stale.m3u8",
+			FetchedAt: baseNow.Add(-3 * time.Minute),
+			Streams:   []dy.LiveStream{{Name: "原画", URL: srv.URL + "/stale.m3u8"}},
+		},
+	}
+	m1.videos.put("live:w10", stale)
+	scope1 := newScope(m1.e)
+	t.Cleanup(scope1.release)
+	if _, err := m1.Play(t.Context(), scope1, PlayRequest{Source: ModeDouyin, ID: "live:w10"}); err != nil {
+		t.Fatalf("stale live refresh failed: %v", err)
+	}
+	if api1.liveRoomCalls != 1 {
+		t.Fatalf("stale liveRoomCalls = %d, want 1", api1.liveRoomCalls)
+	}
+
+	// Case 2: Cached stream <2m old fails (403 expired) -> retries LiveRoom once and succeeds.
+	api2 := &fakeDYAPI{liveRooms: map[string]dy.Video{"w10": freshRoom}}
+	m2 := newTestDYMode(t, api2, true)
+	m2.nowFunc = func() time.Time { return baseNow }
+	expired := dy.Video{
+		ID: "live:r10", Desc: "开播中", Author: "主播",
+		Live: &dy.Live{
+			RoomID: "r10", WebRID: "w10",
+			HLS:       srv.URL + "/expired.m3u8",
+			FetchedAt: baseNow.Add(-30 * time.Second),
+			Streams:   []dy.LiveStream{{Name: "原画", URL: srv.URL + "/expired.m3u8"}},
+		},
+	}
+	m2.videos.put("live:w10", expired)
+	scope2 := newScope(m2.e)
+	t.Cleanup(scope2.release)
+	if _, err := m2.Play(t.Context(), scope2, PlayRequest{Source: ModeDouyin, ID: "live:w10"}); err != nil {
+		t.Fatalf("expired live retry failed: %v", err)
+	}
+	if api2.liveRoomCalls != 1 {
+		t.Fatalf("expired liveRoomCalls = %d, want 1", api2.liveRoomCalls)
+	}
+}
+
+func TestPlayVODFallsBackToBackupCDNURLs(t *testing.T) {
+	cdn := fakeCDN(t)
+	bad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "edge error", http.StatusBadGateway)
+	}))
+	t.Cleanup(bad.Close)
+
+	m := newTestDYMode(t, &fakeDYAPI{}, true)
+	m.videos.put("v-fb", dy.Video{
+		ID:             "v-fb",
+		PlayURL:        bad.URL + "/aweme/v1/play/?video_id=dead",
+		PlayBackupURLs: []string{cdn.URL + "/ok/smart-backup.mp4"},
+		Qualities: []dy.Quality{
+			{
+				Name:       "1080P",
+				URL:        bad.URL + "/aweme/v1/play/?video_id=1080-dead",
+				BackupURLs: []string{cdn.URL + "/ok/1080-backup.mp4"},
+			},
+		},
+	})
+
+	scope := newScope(m.e)
+	t.Cleanup(scope.release)
+	s, err := m.Play(t.Context(), scope, PlayRequest{Source: ModeDouyin, ID: "v-fb", Quality: "1080P"})
+	if err != nil {
+		t.Fatalf("playVOD with backup CDN failed: %v", err)
+	}
+	if got := httpGet(t, s.StreamURL); got != "FAKE-VIDEO:/ok/1080-backup.mp4" {
+		t.Fatalf("backup CDN body = %q, want FAKE-VIDEO:/ok/1080-backup.mp4", got)
+	}
+}
+
+func TestDouyinChannelsIncludePicksByDefaultAndRespectHideDouyinPicks(t *testing.T) {
+	m := newTestDYMode(t, &fakeDYAPI{}, false)
+
+	channelIDs := func(chs []ChannelTab) []string {
+		ids := make([]string, len(chs))
+		for i, ch := range chs {
+			ids[i] = ch.ID
+		}
+		return ids
+	}
+
+	chs, err := m.Channels(t.Context())
+	if err != nil {
+		t.Fatalf("Channels default: %v", err)
+	}
+	wantWithPicks := []string{"recommend", "picks", "follow", "follow_live", "live", "history"}
+	if got := channelIDs(chs); !slices.Equal(got, wantWithPicks) {
+		t.Fatalf("default channels = %v, want %v", got, wantWithPicks)
+	}
+	if chs[1] != (ChannelTab{ID: "picks", Title: "精选", Kind: "grid"}) {
+		t.Fatalf("picks tab = %+v", chs[1])
+	}
+
+	if _, _, err := m.e.settings.Patch([]byte(`{"hideDouyinPicks":true}`)); err != nil {
+		t.Fatalf("Patch hideDouyinPicks=true: %v", err)
+	}
+	if !openSettings(m.e.settings.path).Get().HideDouyinPicks {
+		t.Fatal("reopened HideDouyinPicks = false, want true")
+	}
+	chsHidden, err := m.Channels(t.Context())
+	if err != nil {
+		t.Fatalf("Channels hidden: %v", err)
+	}
+	wantWithoutPicks := []string{"recommend", "follow", "follow_live", "live", "history"}
+	if got := channelIDs(chsHidden); !slices.Equal(got, wantWithoutPicks) {
+		t.Fatalf("hidden channels = %v, want %v", got, wantWithoutPicks)
+	}
+
+	if _, _, err := m.e.settings.Patch([]byte(`{"hideDouyinPicks":false}`)); err != nil {
+		t.Fatalf("Patch hideDouyinPicks=false: %v", err)
+	}
+	if openSettings(m.e.settings.path).Get().HideDouyinPicks {
+		t.Fatal("reopened HideDouyinPicks = true, want false")
+	}
+	chsRestored, err := m.Channels(t.Context())
+	if err != nil {
+		t.Fatalf("Channels restored: %v", err)
+	}
+	if got := channelIDs(chsRestored); !slices.Equal(got, wantWithPicks) {
+		t.Fatalf("restored channels = %v, want %v", got, wantWithPicks)
+	}
+}
+
+func TestDouyinPicksFeedCategoriesPaginationAndLandscapeCards(t *testing.T) {
+	allPage1 := []dy.Video{
+		{
+			ID: "jx-1", Desc: "三十分钟讲透计算机网络", Author: "硬核科普", AuthorID: "sec-1",
+			Cover: "https://example.com/c1.jpg", WideCover: "https://example.com/w1-16x9.jpg",
+			PlayURL: "https://example.com/jx-1.mp4", W: 1920, H: 1080, Duration: 30 * time.Minute,
+		},
+		{
+			ID: "jx-2", Desc: "精选竖屏纪录短片", Author: "纪录者", AuthorID: "sec-2",
+			Cover:   "https://example.com/c2.jpg",
+			PlayURL: "https://example.com/jx-2.mp4", W: 1080, H: 1920, Duration: 4 * time.Minute,
+		},
+	}
+	allPage2 := []dy.Video{
+		{
+			ID: "jx-3", Desc: "第二页长视频", Author: "深度解读", AuthorID: "sec-3",
+			Cover: "https://example.com/c3.jpg", WideCover: "https://example.com/w3-16x9.jpg",
+			PlayURL: "https://example.com/jx-3.mp4", W: 1920, H: 1080, Duration: 18 * time.Minute,
+		},
+	}
+	knowledgePage1 := []dy.Video{
+		{
+			ID: "kn-1", Desc: "量子力学公开课", Author: "物理老师", AuthorID: "sec-k1",
+			Cover: "https://example.com/kn1.jpg", WideCover: "https://example.com/kn1-wide.jpg",
+			PlayURL: "https://example.com/kn-1.mp4", W: 1920, H: 1080, Duration: 25 * time.Minute,
+		},
+	}
+	api := &fakeDYAPI{
+		picksPages: map[int][][]dy.Video{
+			0:      {allPage1, allPage2},
+			300213: {knowledgePage1},
+		},
+	}
+	m := newTestDYMode(t, api, false)
+
+	p1, err := m.Feed(t.Context(), FeedQuery{Channel: "picks"})
+	if err != nil {
+		t.Fatalf("Feed picks page 1: %v", err)
+	}
+	if len(p1.Filters) != 1 || p1.Filters[0].Key != "tab" || p1.Filters[0].Label != "分类" {
+		t.Fatalf("filters = %+v", p1.Filters)
+	}
+	opts := p1.Filters[0].Options
+	if len(opts) != 17 || len(opts) != len(dy.Tabs) {
+		t.Fatalf("filter options len = %d, want 17 (%+v)", len(opts), opts)
+	}
+	if opts[0] != (FilterOption{Value: "", Label: "全部"}) {
+		t.Fatalf("first option = %+v, want 全部", opts[0])
+	}
+	if opts[7] != (FilterOption{Value: "300213", Label: "知识"}) {
+		t.Fatalf("knowledge option = %+v, want 300213/知识", opts[7])
+	}
+	if opts[16] != (FilterOption{Value: "300222", Label: "美妆穿搭"}) {
+		t.Fatalf("last option = %+v, want 300222/美妆穿搭", opts[16])
+	}
+	if len(p1.Items) != 2 || !p1.HasMore || p1.NextCursor == "" {
+		t.Fatalf("page 1 = %+v", p1)
+	}
+	if p1.Items[0].Aspect != Aspect16x9 || p1.Items[0].IsVertical {
+		t.Fatalf("horizontal picks card = %+v, want Aspect=16:9 IsVertical=false", p1.Items[0])
+	}
+	if !strings.Contains(p1.Items[0].Cover, url.QueryEscape("https://example.com/w1-16x9.jpg")) {
+		t.Fatalf("picks card with WideCover used %q, want w1-16x9.jpg", p1.Items[0].Cover)
+	}
+	if p1.Items[1].Aspect != Aspect16x9 || !p1.Items[1].IsVertical {
+		t.Fatalf("vertical picks card = %+v, want Aspect=16:9 for grid alignment and IsVertical=true for player stage", p1.Items[1])
+	}
+	if !strings.Contains(p1.Items[1].Cover, url.QueryEscape("https://example.com/c2.jpg")) {
+		t.Fatalf("picks card without WideCover used %q, want c2.jpg", p1.Items[1].Cover)
+	}
+
+	p2, err := m.Feed(t.Context(), FeedQuery{Channel: "picks", Cursor: p1.NextCursor})
+	if err != nil {
+		t.Fatalf("Feed picks page 2: %v", err)
+	}
+	if len(p2.Items) != 1 || p2.Items[0].ID != "jx-3" || p2.Items[0].Aspect != Aspect16x9 || !p2.HasMore || p2.NextCursor == "" {
+		t.Fatalf("page 2 = %+v", p2)
+	}
+	p3, err := m.Feed(t.Context(), FeedQuery{Channel: "picks", Cursor: p2.NextCursor})
+	if err != nil {
+		t.Fatalf("Feed picks page 3: %v", err)
+	}
+	if len(p3.Items) != 0 || p3.HasMore || p3.NextCursor != "" {
+		t.Fatalf("page 3 = %+v", p3)
+	}
+
+	kn, err := m.Feed(t.Context(), FeedQuery{Channel: "picks", Filter: url.Values{"tab": {"300213"}}})
+	if err != nil {
+		t.Fatalf("Feed picks tab=300213: %v", err)
+	}
+	if len(kn.Items) != 1 || kn.Items[0].ID != "kn-1" || kn.Items[0].Aspect != Aspect16x9 {
+		t.Fatalf("knowledge page = %+v", kn)
+	}
+
+	fallback, err := m.Feed(t.Context(), FeedQuery{Channel: "picks", Filter: url.Values{"tab": {"not-a-tab"}}})
+	if err != nil {
+		t.Fatalf("Feed picks invalid tab: %v", err)
+	}
+	if len(fallback.Items) != 2 || fallback.Items[0].ID != "jx-1" {
+		t.Fatalf("fallback page = %+v", fallback)
+	}
+	if wantCalls := []int{0, 300213, 0}; !slices.Equal(api.picksCalls, wantCalls) {
+		t.Fatalf("picksCalls = %v, want %v", api.picksCalls, wantCalls)
 	}
 }

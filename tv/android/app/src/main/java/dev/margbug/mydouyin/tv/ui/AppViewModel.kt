@@ -1,12 +1,9 @@
 package dev.margbug.mydouyin.tv.ui
 
 import android.app.Application
-import android.app.UiModeManager
 import android.content.Context
 import android.content.ComponentCallbacks2
 import android.content.SharedPreferences
-import android.content.pm.PackageManager
-import android.content.res.Configuration
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.SystemClock
@@ -17,6 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.media3.common.PlaybackException
 import coil3.ImageLoader
 import dev.margbug.mydouyin.tv.core.AddSourceRequest
 import dev.margbug.mydouyin.tv.core.AuthStatus
@@ -32,6 +30,7 @@ import dev.margbug.mydouyin.tv.core.CoreRuntime
 import dev.margbug.mydouyin.tv.core.CoreStart
 import dev.margbug.mydouyin.tv.core.Detail
 import dev.margbug.mydouyin.tv.core.DiskEntry
+import dev.margbug.mydouyin.tv.core.Episode
 import dev.margbug.mydouyin.tv.core.ErrorAction
 import dev.margbug.mydouyin.tv.core.ErrorDetail
 import dev.margbug.mydouyin.tv.core.FeedPage
@@ -47,6 +46,7 @@ import dev.margbug.mydouyin.tv.core.PairRequest
 import dev.margbug.mydouyin.tv.core.PlayRequest
 import dev.margbug.mydouyin.tv.core.PlaySession
 import dev.margbug.mydouyin.tv.core.QrStart
+import dev.margbug.mydouyin.tv.core.QualityOption
 import dev.margbug.mydouyin.tv.core.ReadChapter
 import dev.margbug.mydouyin.tv.core.ReadProgress
 import dev.margbug.mydouyin.tv.core.SearchResponse
@@ -65,6 +65,7 @@ import dev.margbug.mydouyin.tv.player.PlaybackController
 import dev.margbug.mydouyin.tv.remote.Effect
 import dev.margbug.mydouyin.tv.remote.KeyInput
 import dev.margbug.mydouyin.tv.remote.KeyPhase
+import dev.margbug.mydouyin.tv.remote.LongPhase
 import dev.margbug.mydouyin.tv.remote.RemoteKey
 import dev.margbug.mydouyin.tv.remote.ModalKind
 import dev.margbug.mydouyin.tv.remote.OpenAction
@@ -123,6 +124,17 @@ enum class ShortDrawerTab(val label: String) { EPISODES("选集"), RELATED("相�
 
 data class DetailUi(val card: MediaCard, val load: Load<Detail> = Load.Loading, val routeId: String = "", val group: Int = 0)
 
+/** Computes the initial episode/chapter group so DetailScreen opens on the resumed chapter's range. */
+internal fun initialDetailGroup(det: Detail, routeId: String = det.resumeRouteId): Int {
+    val resolvedRouteId = routeId.ifEmpty { det.routes.firstOrNull()?.id.orEmpty() }
+    val episodes = (det.routes.firstOrNull { it.id == resolvedRouteId } ?: det.routes.firstOrNull())?.episodes.orEmpty()
+    if (episodes.isEmpty()) return 0
+    val pos = episodes.indexOfFirst { it.index == det.resumeEpisodeIndex }
+    val targetIndex = if (pos >= 0) pos else det.resumeEpisodeIndex.coerceAtLeast(0)
+    val maxGroup = ((episodes.size - 1) / EPISODES_PER_GROUP).coerceAtLeast(0)
+    return (targetIndex / EPISODES_PER_GROUP).coerceIn(0, maxGroup)
+}
+
 data class CreatorUi(
     val source: Mode,
     val authorId: String,
@@ -135,8 +147,27 @@ data class CreatorUi(
     val channel: String get() = "author:$authorId"
 }
 
-/** The book open in the reader; [top] is the paragraph to scroll to once [chapter] shows ([READER_AT_END]: its last page). */
-data class ReaderUi(val book: MediaCard, val chapter: Load<ReadChapter>, val top: Int = 0, val gen: Int = 0)
+/** Reading position anchor within a chapter: paragraph index + character offset in normalized paragraph text. */
+data class ReaderAnchor(val paragraphIndex: Int = 0, val charOffset: Int = 0)
+
+/** The book open in the reader; [top] is the paragraph to resume at once [chapter] shows ([READER_AT_END]: its last page). */
+data class ReaderUi(
+    val book: MediaCard,
+    val chapter: Load<ReadChapter>,
+    val top: Int = 0,
+    val topCharOffset: Int = 0,
+    val gen: Int = 0,
+)
+
+/** In-reader chapter TOC state, preserving manual scroll offset and sort order within the same book session. */
+data class ReaderTocUi(
+    val bookId: String,
+    val load: Load<List<Episode>> = Load.Loading,
+    val reversed: Boolean = false,
+    val firstVisibleIndex: Int = 0,
+    val firstVisibleOffset: Int = 0,
+    val hasManualScroll: Boolean = false,
+)
 
 const val READER_AT_END = -1
 const val READER_FONT_MIN = 20
@@ -148,6 +179,56 @@ const val READER_TOUCH_FONT_DEFAULT = 18
 
 internal const val READER_PREF_FONT_SP = "fontSp"
 internal const val READER_PREF_WIDTH_PRESET = "widthPreset"
+internal const val READER_PREF_MODE = "readerMode"
+internal const val READER_PREF_LINE_HEIGHT = "lineHeight"
+internal const val READER_PREF_PAGE_TRANSITION = "pageTransition"
+internal const val READER_PREF_ANTI_MISTOUCH = "antiMistouch"
+internal const val READER_PREF_AUTO_SCROLL = "autoScrollSpeed"
+internal const val READER_PREF_ANCHOR_PREFIX = "anchor_"
+
+enum class ReaderMode(val id: String, val label: String) {
+    PAGED("paged", "分页"),
+    SCROLL("scroll", "滚动");
+
+    companion object {
+        val DEFAULT = PAGED
+        fun fromId(id: String?): ReaderMode = entries.firstOrNull { it.id == id } ?: DEFAULT
+    }
+}
+
+enum class ReaderPageTransition(val id: String, val label: String) {
+    NONE("none", "无"),
+    SLIDE("slide", "平移");
+
+    companion object {
+        val DEFAULT = SLIDE
+        fun fromId(id: String?): ReaderPageTransition = entries.firstOrNull { it.id == id } ?: DEFAULT
+    }
+}
+
+enum class ReaderLineHeight(val id: String, val label: String, val multiplier: Float) {
+    COMPACT("1.4", "1.4×", 1.4f),
+    COMFY("1.6", "1.6×", 1.6f),
+    STANDARD("1.8", "1.8×", 1.8f),
+    LOOSE("2.0", "2.0×", 2.0f);
+
+    companion object {
+        val DEFAULT = STANDARD
+        fun fromId(id: String?): ReaderLineHeight = entries.firstOrNull { it.id == id } ?: DEFAULT
+    }
+}
+
+enum class ReaderAutoScrollSpeed(val id: String, val label: String, val dpPerSec: Float) {
+    OFF("off", "关闭", 0f),
+    SLOW("slow", "慢", 32f),
+    MEDIUM("medium", "中", 58f),
+    FAST("fast", "快", 96f);
+
+    companion object {
+        val DEFAULT = OFF
+        fun fromId(id: String?): ReaderAutoScrollSpeed = entries.firstOrNull { it.id == id } ?: DEFAULT
+    }
+}
 
 data class ReaderFontBounds(val minSp: Int, val maxSp: Int, val defaultSp: Int) {
     fun load(savedSp: Int?): Int = (savedSp ?: defaultSp).coerceIn(minSp, maxSp)
@@ -182,11 +263,7 @@ enum class ReaderWidth(
     }
 }
 
-internal fun isTvDevice(context: Context): Boolean {
-    val mode = (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)?.currentModeType
-    return mode == Configuration.UI_MODE_TYPE_TELEVISION ||
-        !context.packageManager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
-}
+internal fun isTvDevice(context: Context): Boolean = detectIsTvDevice(context)
 
 internal fun loadReaderFontSp(prefs: SharedPreferences, isTv: Boolean): Int {
     val bounds = readerFontBounds(isTv)
@@ -208,6 +285,64 @@ internal fun saveReaderWidth(prefs: SharedPreferences, width: ReaderWidth): Read
     return width
 }
 
+internal fun loadReaderMode(prefs: SharedPreferences): ReaderMode =
+    ReaderMode.fromId(prefs.getString(READER_PREF_MODE, null))
+
+internal fun saveReaderMode(prefs: SharedPreferences, mode: ReaderMode): ReaderMode {
+    prefs.edit().putString(READER_PREF_MODE, mode.id).apply()
+    return mode
+}
+
+internal fun loadReaderLineHeight(prefs: SharedPreferences): ReaderLineHeight =
+    ReaderLineHeight.fromId(prefs.getString(READER_PREF_LINE_HEIGHT, null))
+
+internal fun saveReaderLineHeight(prefs: SharedPreferences, lineHeight: ReaderLineHeight): ReaderLineHeight {
+    prefs.edit().putString(READER_PREF_LINE_HEIGHT, lineHeight.id).apply()
+    return lineHeight
+}
+
+internal fun loadReaderPageTransition(prefs: SharedPreferences): ReaderPageTransition =
+    ReaderPageTransition.fromId(prefs.getString(READER_PREF_PAGE_TRANSITION, null))
+
+internal fun saveReaderPageTransition(prefs: SharedPreferences, transition: ReaderPageTransition): ReaderPageTransition {
+    prefs.edit().putString(READER_PREF_PAGE_TRANSITION, transition.id).apply()
+    return transition
+}
+
+internal fun loadReaderAntiMistouch(prefs: SharedPreferences): Boolean =
+    prefs.getBoolean(READER_PREF_ANTI_MISTOUCH, true)
+
+internal fun saveReaderAntiMistouch(prefs: SharedPreferences, enabled: Boolean): Boolean {
+    prefs.edit().putBoolean(READER_PREF_ANTI_MISTOUCH, enabled).apply()
+    return enabled
+}
+
+internal fun loadReaderAutoScrollSpeed(prefs: SharedPreferences): ReaderAutoScrollSpeed =
+    ReaderAutoScrollSpeed.fromId(prefs.getString(READER_PREF_AUTO_SCROLL, null))
+
+internal fun saveReaderAutoScrollSpeed(prefs: SharedPreferences, speed: ReaderAutoScrollSpeed): ReaderAutoScrollSpeed {
+    prefs.edit().putString(READER_PREF_AUTO_SCROLL, speed.id).apply()
+    return speed
+}
+
+internal fun saveReaderAnchor(prefs: SharedPreferences, bookId: String, itemId: String, anchor: ReaderAnchor) {
+    if (bookId.isEmpty() || itemId.isEmpty()) return
+    prefs.edit()
+        .putString("$READER_PREF_ANCHOR_PREFIX$bookId", "$itemId|${anchor.paragraphIndex.coerceAtLeast(0)}|${anchor.charOffset.coerceAtLeast(0)}")
+        .apply()
+}
+
+internal fun loadReaderCharOffset(prefs: SharedPreferences, bookId: String, itemId: String, paragraphIndex: Int): Int {
+    if (bookId.isEmpty() || itemId.isEmpty()) return 0
+    val raw = prefs.getString("$READER_PREF_ANCHOR_PREFIX$bookId", null) ?: return 0
+    val parts = raw.split('|')
+    if (parts.size != 3) return 0
+    val savedItemId = parts[0]
+    val savedParagraph = parts[1].toIntOrNull() ?: return 0
+    val savedChar = parts[2].toIntOrNull() ?: return 0
+    return if (savedItemId == itemId && savedParagraph == paragraphIndex) savedChar.coerceAtLeast(0) else 0
+}
+
 internal fun MediaCard.reservationOnly() = extra["reservationOnly"] == JsonPrimitive(true)
 
 internal sealed interface EndOfPlaybackAction {
@@ -218,21 +353,49 @@ internal sealed interface EndOfPlaybackAction {
     data object ShowLastEpisodeToast : EndOfPlaybackAction
 }
 
+private fun PlaySession.nextEpisode(): Episode? {
+    val pos = episodes.indexOfFirst { it.index == currentEpisodeIndex }
+    return if (pos >= 0) {
+        episodes.getOrNull(pos + 1)
+    } else {
+        episodes.firstOrNull { it.index > currentEpisodeIndex }
+    }
+}
+
+private fun PlaySession.playableNextCard(): MediaCard? = nextCard?.takeIf { next ->
+    !next.reservationOnly() &&
+        !(next.source == source && next.id == id && next.episodeIndex == currentEpisodeIndex)
+}
+
+internal fun prefetchKey(r: PlayRequest): String =
+    "${r.source.id}|${r.id}|${r.routeId}|${r.episodeIndex}|${r.episodeId}|${r.quality}"
+
+internal fun nextPrefetchRequest(
+    session: PlaySession?,
+    request: PlayRequest?,
+    queue: PlaybackQueue?,
+    queuedRequest: (MediaCard) -> PlayRequest,
+): PlayRequest? {
+    if (session != null) {
+        if (session.episodes.size > 1) {
+            val nextEp = session.nextEpisode()
+            if (nextEp != null && request != null) {
+                return request.copy(episodeIndex = nextEp.index, episodeId = nextEp.id)
+            }
+        }
+        session.playableNextCard()?.let { return queuedRequest(it) }
+    }
+    val next = queue?.cards?.getOrNull(queue.index + 1) ?: return null
+    return queuedRequest(next)
+}
+
 internal fun nextPlaybackAfterEnd(
     session: PlaySession,
     isShortFeed: Boolean,
     autoplayNext: Boolean,
 ): EndOfPlaybackAction {
-    val pos = session.episodes.indexOfFirst { it.index == session.currentEpisodeIndex }
-    val nextEp = if (pos >= 0) {
-        session.episodes.getOrNull(pos + 1)
-    } else {
-        session.episodes.firstOrNull { it.index > session.currentEpisodeIndex }
-    }
-    val playableNextCard = session.nextCard?.takeIf { next ->
-        !next.reservationOnly() &&
-            !(next.source == session.source && next.id == session.id && next.episodeIndex == session.currentEpisodeIndex)
-    }
+    val nextEp = session.nextEpisode()
+    val playableNextCard = session.playableNextCard()
     if (isShortFeed) {
         if (nextEp != null) return EndOfPlaybackAction.Episode(nextEp.index)
         if (autoplayNext && playableNextCard != null) {
@@ -433,6 +596,16 @@ internal fun liveListFor(card: MediaCard, list: List<MediaCard>): LiveList {
     return LiveList(groups, flatIndex)
 }
 
+internal const val MAX_LIVE_AUTO_DOWNGRADES = 4
+internal const val MAX_PREFETCHED = 2
+
+/** Picks the next lower quality tier from a finest-first live quality list, or null at the lowest tier. */
+internal fun nextLowerLiveQuality(qualities: List<QualityOption>): QualityOption? {
+    if (qualities.size < 2) return null
+    val activeIdx = qualities.indexOfFirst { it.active }
+    return if (activeIdx >= 0) qualities.getOrNull(activeIdx + 1) else qualities.getOrNull(1)
+}
+
 class AppViewModel internal constructor(
     app: Application,
     sleepScope: CoroutineScope? = null,
@@ -497,14 +670,27 @@ class AppViewModel internal constructor(
     // --- playback ---
     var settings by mutableStateOf(TvSettings())
         private set
-    val playback = PlaybackController(app, viewModelScope, { client }, { settings }, ::onPlaybackEnded)
+    val playback = PlaybackController(
+        app,
+        viewModelScope,
+        { client },
+        { settings },
+        ::onPlaybackEnded,
+        ::onLivePlayerError,
+        ::onLivePlayerStall,
+    )
     val sleepTimer = SleepTimerController(sleepScope ?: viewModelScope, sleepClockMs, ::onSleepTimerExpired)
     var playbackQueue by mutableStateOf<PlaybackQueue?>(null)
         private set
     var liveList by mutableStateOf<LiveList?>(null)
         private set
+    private val livePreferredQualityBySource = HashMap<Mode, String>()
+    private var liveRecoveryRoomKey = ""
+    private var liveAutoDowngradeCount = 0
+    private var liveFreshReconnectAttempted = false
     private var resolveJob: Job? = null
-    private val prefetched = HashMap<String, PlaySession>()
+    private val prefetched = LinkedHashMap<String, PlaySession>()
+    private val prefetchInFlight = HashSet<String>()
     var comments by mutableStateOf<Load<List<Comment>>?>(null)
         private set
     var shortDrawerTab by mutableStateOf(ShortDrawerTab.EPISODES)
@@ -548,6 +734,9 @@ class AppViewModel internal constructor(
         private set
     var toast by mutableStateOf<ToastUi?>(null)
         private set
+    internal var cloudSyncClockMs: () -> Long = { SystemClock.elapsedRealtime() }
+    private var lastHongguoCloudSyncMs: Long = Long.MIN_VALUE
+    private var hongguoCloudSyncJob: Job? = null
 
     init {
         viewModelScope.launch { ApkInstall.events.collect(::onInstallEvent) }
@@ -587,6 +776,7 @@ class AppViewModel internal constructor(
                     val lastModeId = modePreferences.all["lastMode"] as? String
                     selectMode(startupMode(lastModeId, settings.defaultMode, modes, settings.hiddenModes.toSet()))
                     refreshHistory()
+                    syncHongguoCloud(force = true)
                     launch { refreshCompanion() }
                     refreshRemoteUrl()
                 }
@@ -638,6 +828,11 @@ class AppViewModel internal constructor(
             return false
         }
         if (input.key == RemoteKey.BACK && input.phase == KeyPhase.DOWN && remote == RemoteState.BrowseContent && backInsidePage()) return true
+        val longLive = remote as? RemoteState.LongPlayer
+        if (longLive != null && longLive.live && longLive.phase == LongPhase.Playing && playback.error != null && input.key == RemoteKey.OK) {
+            if (input.phase == KeyPhase.DOWN && input.repeat == 0) reconnectLive()
+            return true
+        }
         if (remote is RemoteState.LongPlayer || remote is RemoteState.ShortFeed) showPlayerChrome()
         return apply(RemoteMachine.onKey(remote, input))
     }
@@ -699,6 +894,8 @@ class AppViewModel internal constructor(
                 playback.close()
                 playbackQueue = null
                 liveList = null
+                livePreferredQualityBySource.clear()
+                resetLiveRecoveryState()
                 comments = null
                 relatedWorks = null
                 relatedWorksForId = null
@@ -759,7 +956,10 @@ class AppViewModel internal constructor(
                 playOrigin = event.card
                 play(req, live = event.card.isLive || event.card.source == Mode.LIVE, startAtSec = event.positionSec)
             }
-            is CoreEvent.CompanionChanged -> companion = companion.copy(paired = event.paired, online = event.online, peerName = event.peerName)
+            is CoreEvent.CompanionChanged -> {
+                companion = companion.copy(paired = event.paired, online = event.online, peerName = event.peerName)
+                if (page == Page.COMPANION) viewModelScope.launch { refreshCompanion() }
+            }
             is CoreEvent.AuthUpdated -> {
                 modes = modes.map { if (it.id == event.mode) it.copy(signedIn = event.signedIn, needsLogin = !event.signedIn && it.needsLogin) else it }
                 if (event.signedIn) showToast("${event.mode.fallbackLabel} 已登录 ${event.account}")
@@ -1271,7 +1471,10 @@ class AppViewModel internal constructor(
             val d = detail ?: return@launch
             if (d.card != card) return@launch
             detail = r.fold(
-                { det -> d.copy(load = Load.Ready(det), routeId = det.resumeRouteId.ifEmpty { det.routes.firstOrNull()?.id.orEmpty() }) },
+                { det ->
+                    val routeId = det.resumeRouteId.ifEmpty { det.routes.firstOrNull()?.id.orEmpty() }
+                    d.copy(load = Load.Ready(det), routeId = routeId, group = initialDetailGroup(det, routeId))
+                },
                 { d.copy(load = Load.Failed(errorOf(it))) },
             )
         }
@@ -1322,28 +1525,11 @@ class AppViewModel internal constructor(
         val c = client ?: return
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
-            val cached = prefetched.remove(keyOf(request))
+            val cached = prefetched.remove(prefetchKey(request))
             val r = if (cached != null) Result.success(cached) else runCatching { c.play(request) }
             ensureActive()
             r.onSuccess { s ->
-                if (remote is RemoteState.LongPlayer || remote is RemoteState.ShortFeed) {
-                    playback.open(s, request, startAtSec, playOrigin)
-                    if (remote is RemoteState.ShortFeed) {
-                        comments = null
-                        if (relatedWorksForId != s.id) {
-                            relatedWorksJob?.cancel()
-                            relatedWorks = null
-                            relatedWorksForId = null
-                            shortDrawerTab = if (s.episodes.size > 1) ShortDrawerTab.EPISODES else ShortDrawerTab.COMMENTS
-                        }
-                        if (s.source == Mode.HONGGUO && relatedWorksForId != s.id) {
-                            loadRelatedWorks()
-                        }
-                        prefetchNext()
-                    }
-                } else {
-                    closeCorePlayAsync(s.sessionId)
-                }
+                onSessionResolved(s, request, startAtSec)
             }.onFailure { e ->
                 showError(e)
                 playback.failSwitch(errorOf(e).message)
@@ -1352,11 +1538,35 @@ class AppViewModel internal constructor(
         }
     }
 
-    private fun keyOf(r: PlayRequest) = "${r.source.id}|${r.id}|${r.routeId}|${r.episodeIndex}|${r.quality}"
+    private fun onSessionResolved(s: PlaySession, request: PlayRequest, startAtSec: Int?) {
+        if (remote is RemoteState.LongPlayer || remote is RemoteState.ShortFeed) {
+            playback.open(s, request, startAtSec, playOrigin)
+            if (remote is RemoteState.ShortFeed) {
+                comments = null
+                if (relatedWorksForId != s.id) {
+                    relatedWorksJob?.cancel()
+                    relatedWorks = null
+                    relatedWorksForId = null
+                    shortDrawerTab = if (s.episodes.size > 1) ShortDrawerTab.EPISODES else ShortDrawerTab.COMMENTS
+                }
+                if (s.source == Mode.HONGGUO && relatedWorksForId != s.id) {
+                    loadRelatedWorks()
+                }
+                prefetchNext()
+            }
+        } else {
+            closeCorePlayAsync(s.sessionId)
+        }
+    }
 
     fun switchQuality(id: String) {
         val r = playback.request ?: return
-        val resumeSec = if (playback.session?.isLive == true) null else (playback.positionMs() / 1000).toInt()
+        val isLive = playback.session?.isLive == true
+        if (isLive) {
+            livePreferredQualityBySource[r.source] = id
+            resetLiveRecoveryState()
+        }
+        val resumeSec = if (isLive) null else (playback.positionMs() / 1000).toInt()
         resolve(r.copy(quality = id), resumeSec)
     }
 
@@ -1370,8 +1580,19 @@ class AppViewModel internal constructor(
         val s = playback.session ?: return
         val r = playback.request ?: return
         val ep = s.episodes.firstOrNull { it.index == index } ?: return
-        playback.prepareSwitch()
-        resolve(r.copy(episodeIndex = ep.index, episodeId = ep.id), 0)
+        val req = r.copy(episodeIndex = ep.index, episodeId = ep.id)
+        val cached = prefetched.remove(prefetchKey(req))
+        if (cached != null) {
+            resolveJob?.cancel()
+            onSessionResolved(cached, req, startAtSec = 0)
+            return
+        }
+        if (playback.canSeamlessEpisodeSwitch()) {
+            playback.prepareEpisodeSwitch()
+        } else {
+            playback.prepareSwitch()
+        }
+        resolve(req, 0)
     }
 
     private fun episodeStep(delta: Int) {
@@ -1545,18 +1766,44 @@ class AppViewModel internal constructor(
         }
     }
 
-    /** Resolves the next video in the background so ↓ starts at once. */
+    private fun nextPrefetchRequest(): PlayRequest? =
+        nextPrefetchRequest(playback.session, playback.request, playbackQueue, ::queuedRequestFor)
+
+    /** Resolves the next episode, season, or feed card in the background so advance starts at once. */
     private fun prefetchNext() {
-        val q = playbackQueue ?: return
-        val next = q.cards.getOrNull(q.index + 1) ?: return
-        val req = queuedRequestFor(next)
-        val key = keyOf(req)
-        if (prefetched.containsKey(key)) return
-        val c = client ?: return
+        val req = nextPrefetchRequest() ?: return
+        val key = prefetchKey(req)
+        if (prefetched.containsKey(key) || !prefetchInFlight.add(key)) return
+        val c = client ?: run {
+            prefetchInFlight.remove(key)
+            return
+        }
         viewModelScope.launch {
-            runCatching { c.play(req) }.onSuccess { s ->
-                if (remote is RemoteState.ShortFeed) prefetched[key] = s else closeCorePlayAsync(s.sessionId)
+            try {
+                runCatching { c.play(req) }.onSuccess { s ->
+                    if (remote is RemoteState.ShortFeed && nextPrefetchRequest()?.let(::prefetchKey) == key) {
+                        storePrefetched(key, s)
+                    } else {
+                        closeCorePlayAsync(s.sessionId)
+                    }
+                }
+            } finally {
+                prefetchInFlight.remove(key)
             }
+        }
+    }
+
+    private fun storePrefetched(key: String, session: PlaySession) {
+        prefetched.remove(key)?.let { previous ->
+            if (previous.sessionId != session.sessionId) closeCorePlayAsync(previous.sessionId)
+        }
+        prefetched[key] = session
+        while (prefetched.size > MAX_PREFETCHED) {
+            val iterator = prefetched.entries.iterator()
+            if (!iterator.hasNext()) break
+            val evicted = iterator.next().value
+            iterator.remove()
+            closeCorePlayAsync(evicted.sessionId)
         }
     }
 
@@ -1697,12 +1944,79 @@ class AppViewModel internal constructor(
 
     // --- live ---
 
+    internal fun liveRequestFor(card: MediaCard): PlayRequest {
+        val preferred = livePreferredQualityBySource[card.source]
+            ?: playback.request?.takeIf { playback.session?.isLive == true && it.source == card.source }?.quality
+        return requestFor(card).copy(quality = preferred.orEmpty())
+    }
+
+    private fun resetLiveRecoveryState() {
+        liveRecoveryRoomKey = ""
+        liveAutoDowngradeCount = 0
+        liveFreshReconnectAttempted = false
+    }
+
+    private fun ensureLiveRecoveryRoom(session: PlaySession) {
+        val key = "${session.source.id}|${session.id}"
+        if (liveRecoveryRoomKey != key) {
+            liveRecoveryRoomKey = key
+            liveAutoDowngradeCount = 0
+            liveFreshReconnectAttempted = false
+        }
+    }
+
+    internal fun onLivePlayerError(e: PlaybackException): Boolean {
+        val s = playback.session ?: return false
+        val r = playback.request ?: return false
+        if (!s.isLive) return false
+        ensureLiveRecoveryRoom(s)
+        val next = nextLowerLiveQuality(s.qualities)
+        if (next != null && liveAutoDowngradeCount < MAX_LIVE_AUTO_DOWNGRADES) {
+            liveAutoDowngradeCount++
+            showToast("直播流中断，已自动切换至${next.label}")
+            playback.prepareSwitch(playOrigin)
+            resolve(r.copy(quality = next.id), startAtSec = null)
+            return true
+        }
+        if (!liveFreshReconnectAttempted) {
+            liveFreshReconnectAttempted = true
+            showToast("直播连接中断，正在自动重连…")
+            playback.prepareSwitch(playOrigin)
+            resolve(r, startAtSec = null)
+            return true
+        }
+        return false
+    }
+
+    internal fun onLivePlayerStall(): Boolean {
+        val s = playback.session ?: return false
+        val r = playback.request ?: return false
+        if (!s.isLive) return false
+        ensureLiveRecoveryRoom(s)
+        val next = nextLowerLiveQuality(s.qualities) ?: return false
+        if (liveAutoDowngradeCount >= MAX_LIVE_AUTO_DOWNGRADES) return false
+        liveAutoDowngradeCount++
+        showToast("网络卡顿，已自动降低画质至${next.label}")
+        resolve(r.copy(quality = next.id), startAtSec = null)
+        return true
+    }
+
+    fun reconnectLive() {
+        val r = playback.request ?: return
+        resetLiveRecoveryState()
+        playback.prepareSwitch(playOrigin)
+        showToast("正在刷新重连直播…")
+        resolve(r, startAtSec = null)
+    }
+
     fun playLiveChannel(index: Int) {
         val l = liveList ?: return
         val card = l.flat.getOrNull(index) ?: return
         liveList = l.copy(index = index)
         playOrigin = card
-        resolve(requestFor(card))
+        resetLiveRecoveryState()
+        playback.resetLiveRecovery()
+        resolve(liveRequestFor(card))
     }
 
     /** ↑↓, CH± or a swipe on live (#352): the channel's name shows at once, before its stream resolves. */
@@ -1912,6 +2226,31 @@ class AppViewModel internal constructor(
         viewModelScope.launch { history = runCatching { c.history() }.fold({ Load.Ready(it) }, { Load.Failed(errorOf(it)) }) }
     }
 
+    /**
+     * Pulls Hongguo cloud history into the local core store when signed in,
+     * then refreshes unified history and the active 追剧 tab (#505 D-3 / D-4).
+     */
+    internal fun syncHongguoCloud(force: Boolean = false) {
+        val c = client ?: return
+        if (hongguoCloudSyncJob?.isActive == true) return
+        val now = cloudSyncClockMs()
+        if (!force && lastHongguoCloudSyncMs != Long.MIN_VALUE && now - lastHongguoCloudSyncMs < HONGGUO_CLOUD_SYNC_DEBOUNCE_MS) return
+        lastHongguoCloudSyncMs = now
+        hongguoCloudSyncJob = viewModelScope.launch {
+            val status = runCatching { c.authStatus() }.getOrNull() ?: return@launch
+            if (status.modes[Mode.HONGGUO.id]?.signedIn != true) return@launch
+            val synced = runCatching {
+                c.feed(Mode.HONGGUO, "track", filter = mapOf("track" to "recent"))
+            }.isSuccess
+            if (!synced) return@launch
+            refreshHistory()
+            if (page == Page.FEED && mode == Mode.HONGGUO && channelId == "track") {
+                val key = feedKey(Mode.HONGGUO, "track")
+                loadFeed(Mode.HONGGUO, "track", feeds[key]?.filter ?: emptyMap())
+            }
+        }
+    }
+
     fun deleteHistory(card: MediaCard) {
         val c = client ?: return
         viewModelScope.launch {
@@ -2018,13 +2357,15 @@ class AppViewModel internal constructor(
         }
     }
 
-    /** Back from the system page that grants the install permission: carry on installing. */
+    /** Back from background or system install-permission page (#505 D-3). */
     fun onResumed() {
-        val r = update as? UpdateUi.Ready ?: return
-        when {
-            r.needsPermission && ApkInstall.allowed(getApplication()) -> installUpdate()
-            r.installing && updateJob?.isActive != true -> update = r.copy(installing = false)
+        (update as? UpdateUi.Ready)?.let { r ->
+            when {
+                r.needsPermission && ApkInstall.allowed(getApplication()) -> installUpdate()
+                r.installing && updateJob?.isActive != true -> update = r.copy(installing = false)
+            }
         }
+        syncHongguoCloud(force = false)
     }
 
     // ---------------------------------------------------------------- settings & accounts
@@ -2036,11 +2377,27 @@ class AppViewModel internal constructor(
         settings = next
         viewModelScope.launch {
             runCatching { c.saveSettings(next) }
-                .onSuccess { settings = it }
+                .onSuccess { applySavedSettings(prev, it) }
                 .onFailure {
                     if (settings == next) settings = prev
                     showError(it)
                 }
+        }
+    }
+
+    private fun applySavedSettings(prev: TvSettings, saved: TvSettings) {
+        settings = saved
+        if (prev.hideDouyinPicks != saved.hideDouyinPicks) {
+            if (saved.hideDouyinPicks) {
+                feeds.remove(feedKey(Mode.DOUYIN, "picks"))
+            }
+            if (mode == Mode.DOUYIN) {
+                if (saved.hideDouyinPicks && channelId == "picks") {
+                    val fallback = channels.valueOrNull?.firstOrNull { it.id == "recommend" }
+                    if (fallback != null) selectChannel(fallback, showFeed = false) else channelId = "recommend"
+                }
+                loadChannels(Mode.DOUYIN)
+            }
         }
     }
 
@@ -2207,7 +2564,7 @@ class AppViewModel internal constructor(
 
     // ---------------------------------------------------------------- companion
 
-    private suspend fun refreshCompanion() {
+    internal suspend fun refreshCompanion() {
         val c = client ?: return
         runCatching { c.companionStatus() }.onSuccess { companion = it }
     }
@@ -2263,6 +2620,8 @@ class AppViewModel internal constructor(
                         loadModes()
                         invalidateAllModes()
                         refreshSources()
+                        val prevSettings = settings
+                        runCatching { c.settings() }.onSuccess { applySavedSettings(prevSettings, it) }
                     } else {
                         pairing = p.copy(code = "", busy = false, error = "配对码不对，请看电脑上的 6 位数字")
                     }
@@ -2281,6 +2640,40 @@ class AppViewModel internal constructor(
                 loadModes()
                 invalidateAllModes()
                 refreshSources()
+                val prevSettings = settings
+                runCatching { c.settings() }.onSuccess { applySavedSettings(prevSettings, it) }
+            }.onFailure(::showError)
+        }
+    }
+
+    fun activateCompanion(peerId: String, fallbackName: String = "") {
+        val c = client ?: return
+        viewModelScope.launch {
+            runCatching { c.activateCompanion(peerId) }.onSuccess { res ->
+                val name = res.peerName.ifEmpty { fallbackName.ifEmpty { res.peerId } }
+                val msg = if (res.appliedSnapshot && !res.online) {
+                    "已切换至 ${name}（离线配置已生效）"
+                } else {
+                    "已切换至 $name"
+                }
+                showToast(msg)
+                refreshCompanion()
+                refreshAuth()
+                loadModes()
+                invalidateAllModes()
+                refreshSources()
+                val prevSettings = settings
+                runCatching { c.settings() }.onSuccess { applySavedSettings(prevSettings, it) }
+            }.onFailure(::showError)
+        }
+    }
+
+    fun removeSavedCompanion(peerId: String) {
+        val c = client ?: return
+        viewModelScope.launch {
+            runCatching { c.removeSavedCompanion(peerId) }.onSuccess {
+                showToast("已移除该客厅伴侣记录")
+                refreshCompanion()
             }.onFailure(::showError)
         }
     }
@@ -2288,7 +2681,7 @@ class AppViewModel internal constructor(
     fun unpairCompanion() {
         val c = client ?: return
         viewModelScope.launch {
-            runCatching { c.unpair() }.onSuccess { showToast("已解除配对"); refreshCompanion() }.onFailure(::showError)
+            runCatching { c.unpair() }.onSuccess { showToast("已断开当前客厅伴侣连接"); refreshCompanion() }.onFailure(::showError)
         }
     }
 
@@ -2297,21 +2690,35 @@ class AppViewModel internal constructor(
     private val isTv: Boolean = isTvDevice(app)
     var reader by mutableStateOf<ReaderUi?>(null)
         private set
+    var readerToc by mutableStateOf<ReaderTocUi?>(null)
+        private set
     private val readerPrefs = app.getSharedPreferences("reader", Context.MODE_PRIVATE)
     var readerFontSp by mutableIntStateOf(loadReaderFontSp(readerPrefs, isTv))
         private set
     var readerWidth by mutableStateOf(loadReaderWidth(readerPrefs))
         private set
+    var readerMode by mutableStateOf(loadReaderMode(readerPrefs))
+        private set
+    var readerLineHeight by mutableStateOf(loadReaderLineHeight(readerPrefs))
+        private set
+    var readerPageTransition by mutableStateOf(loadReaderPageTransition(readerPrefs))
+        private set
+    var readerAntiMistouch by mutableStateOf(loadReaderAntiMistouch(readerPrefs))
+        private set
+    var readerAutoScrollSpeed by mutableStateOf(loadReaderAutoScrollSpeed(readerPrefs))
+        private set
     private val _readerPages = MutableSharedFlow<Int>(extraBufferCapacity = 8)
-    /** Page turns for the reader's list to scroll; at a chapter's end it calls [turnChapter]. */
+    /** Page turns for the reader to step; at a chapter's end it calls [turnChapter]. */
     val readerPages: SharedFlow<Int> = _readerPages
-    /** The paragraph at the top of the reader now. */
-    private var readerAt = 0
+    /** Live reading anchor `(paragraphIndex, charOffset)` preserved across typography/mode changes. */
+    var readerAnchor by mutableStateOf(ReaderAnchor())
+        private set
     private var readerSaveJob: Job? = null
     private var readerNext: ReadChapter? = null
 
     /** Opens [book] at [itemId], or where it was left when empty. */
     fun openReader(book: MediaCard, itemId: String = "") {
+        if (readerToc?.bookId != book.id) readerToc = null
         intent(UiIntent.OpenReader)
         loadChapter(book, itemId, atEnd = false)
     }
@@ -2331,8 +2738,16 @@ class AppViewModel internal constructor(
     }
 
     private fun showChapter(book: MediaCard, ch: ReadChapter, atEnd: Boolean, gen: Int) {
-        readerAt = if (atEnd) ch.paragraphs.lastIndex.coerceAtLeast(0) else ch.paragraph
-        reader = ReaderUi(book, Load.Ready(ch), top = if (atEnd) READER_AT_END else ch.paragraph, gen = gen)
+        val startParagraph = if (atEnd) ch.paragraphs.lastIndex.coerceAtLeast(0) else ch.paragraph
+        val startChar = if (atEnd) 0 else loadReaderCharOffset(readerPrefs, book.id, ch.itemId, startParagraph)
+        readerAnchor = ReaderAnchor(startParagraph, startChar)
+        reader = ReaderUi(
+            book = book,
+            chapter = Load.Ready(ch),
+            top = if (atEnd) READER_AT_END else startParagraph,
+            topCharOffset = startChar,
+            gen = gen,
+        )
         saveReading()
         if (ch.nextId.isEmpty()) return
         val c = client ?: return
@@ -2361,17 +2776,77 @@ class AppViewModel internal constructor(
         loadChapter(r.book, id, atEnd)
     }
 
-    /** 目录 in the reader's panel: the book's detail page, whose contents pick a chapter. */
-    fun readerContents() {
+    /** Opens the in-reader vertical TOC drawer without closing the reader (#481). */
+    fun openReaderToc() {
         val book = reader?.book ?: return
-        intent(UiIntent.CloseReader)
-        openDetail(book)
+        intent(UiIntent.OpenReaderToc)
+        val existing = readerToc
+        if (existing != null && existing.bookId == book.id && existing.load is Load.Ready) return
+        val cachedEpisodes = detail?.takeIf { it.card.id == book.id }
+            ?.load?.valueOrNull
+            ?.routes?.firstOrNull()?.episodes
+        if (!cachedEpisodes.isNullOrEmpty()) {
+            readerToc = ReaderTocUi(bookId = book.id, load = Load.Ready(cachedEpisodes))
+            return
+        }
+        fetchReaderToc(book)
     }
 
-    /** The reader's list settled with [paragraph] on top; saved once it rests 1.5 s. */
-    fun onReaderAt(paragraph: Int) {
-        if (paragraph == readerAt) return
-        readerAt = paragraph
+    fun reloadReaderToc() {
+        val book = reader?.book ?: return
+        fetchReaderToc(book)
+    }
+
+    private fun fetchReaderToc(book: MediaCard) {
+        val c = client ?: return
+        val prev = readerToc?.takeIf { it.bookId == book.id }
+        readerToc = (prev ?: ReaderTocUi(bookId = book.id)).copy(load = Load.Loading)
+        viewModelScope.launch {
+            val r = runCatching { c.detail(book.copy(source = Mode.FANQIE)) }
+            if (reader?.book?.id != book.id) return@launch
+            val cur = readerToc?.takeIf { it.bookId == book.id } ?: ReaderTocUi(bookId = book.id)
+            readerToc = r.fold(
+                { det -> cur.copy(load = Load.Ready(det.routes.firstOrNull()?.episodes.orEmpty())) },
+                { cur.copy(load = Load.Failed(errorOf(it))) },
+            )
+        }
+    }
+
+    fun toggleReaderTocOrder() {
+        val cur = readerToc ?: return
+        readerToc = cur.copy(reversed = !cur.reversed, hasManualScroll = false, firstVisibleIndex = 0, firstVisibleOffset = 0)
+    }
+
+    fun onReaderTocScrolled(firstVisibleIndex: Int, firstVisibleOffset: Int) {
+        val cur = readerToc ?: return
+        if (cur.hasManualScroll && cur.firstVisibleIndex == firstVisibleIndex && cur.firstVisibleOffset == firstVisibleOffset) return
+        readerToc = cur.copy(
+            firstVisibleIndex = firstVisibleIndex.coerceAtLeast(0),
+            firstVisibleOffset = firstVisibleOffset.coerceAtLeast(0),
+            hasManualScroll = true,
+        )
+    }
+
+    fun resetReaderTocScroll() {
+        val cur = readerToc ?: return
+        readerToc = cur.copy(hasManualScroll = false)
+    }
+
+    fun openReaderChapter(itemId: String) {
+        val r = reader ?: return
+        intent(UiIntent.CloseReaderToc)
+        if (itemId.isEmpty() || itemId == r.chapter.valueOrNull?.itemId) return
+        loadChapter(r.book, itemId, atEnd = false)
+    }
+
+    /** 目录 in the reader's panel: opens the in-reader vertical TOC drawer. */
+    fun readerContents() = openReaderToc()
+
+    /** The reader settled on [paragraph] + [charOffset]; saved once it rests 1.5 s. */
+    fun onReaderAt(paragraph: Int, charOffset: Int = 0) {
+        val next = ReaderAnchor(paragraph.coerceAtLeast(0), charOffset.coerceAtLeast(0))
+        if (next == readerAnchor) return
+        readerAnchor = next
         readerSaveJob?.cancel()
         readerSaveJob = viewModelScope.launch {
             delay(1_500)
@@ -2382,8 +2857,10 @@ class AppViewModel internal constructor(
     private fun saveReading(): Job? {
         readerSaveJob?.cancel()
         val ch = reader?.chapter?.valueOrNull ?: return null
+        val anchor = readerAnchor
+        saveReaderAnchor(readerPrefs, ch.bookId, ch.itemId, anchor)
         val c = client ?: return null
-        val p = ReadProgress(ch.bookId, ch.itemId, readerAt)
+        val p = ReadProgress(ch.bookId, ch.itemId, anchor.paragraphIndex)
         return viewModelScope.launch { runCatching { c.saveReadProgress(p) } }
     }
 
@@ -2395,11 +2872,32 @@ class AppViewModel internal constructor(
         readerWidth = saveReaderWidth(readerPrefs, width)
     }
 
+    fun selectReaderMode(mode: ReaderMode) {
+        readerMode = saveReaderMode(readerPrefs, mode)
+    }
+
+    fun selectReaderLineHeight(lineHeight: ReaderLineHeight) {
+        readerLineHeight = saveReaderLineHeight(readerPrefs, lineHeight)
+    }
+
+    fun selectReaderPageTransition(transition: ReaderPageTransition) {
+        readerPageTransition = saveReaderPageTransition(readerPrefs, transition)
+    }
+
+    fun selectReaderAntiMistouch(enabled: Boolean) {
+        readerAntiMistouch = saveReaderAntiMistouch(readerPrefs, enabled)
+    }
+
+    fun selectReaderAutoScrollSpeed(speed: ReaderAutoScrollSpeed) {
+        readerAutoScrollSpeed = saveReaderAutoScrollSpeed(readerPrefs, speed)
+    }
+
     /** Leaving the reader: once the place is saved, the detail page and the shelves show it. */
     private fun closeReader() {
         val book = reader?.book
         val saved = saveReading()
         reader = null
+        readerToc = null
         readerNext = null
         viewModelScope.launch {
             saved?.join()
@@ -2557,10 +3055,15 @@ class AppViewModel internal constructor(
     }
 
     override fun onCleared() {
+        hongguoCloudSyncJob?.cancel()
         sleepTimer.clear()
         playback.close()
         bridge?.stop()
         CoreRuntime.stop()
+    }
+
+    companion object {
+        internal const val HONGGUO_CLOUD_SYNC_DEBOUNCE_MS = 45_000L
     }
 }
 
