@@ -48,6 +48,17 @@ jobs:
           scripts/build-android-tv-core.sh --abi arm64-v8a
       - name: Test mobile update and upstream core contract
         run: go test ./internal/core -run 'TestMobile|TestVersionsCompare|TestLatestTVVersion|TestPickTVAsset' -count=1
+      - name: Prefer Google Cloud Maven Central mirror for candidate CI
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("tv/android/settings.gradle.kts")
+          source = p.read_text()
+          original = "        mavenCentral()"
+          assert source.count(original) == 2, "Unexpected repository configuration"
+          mirror = '        maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }'
+          p.write_text(source.replace(original, mirror + "\n" + original))
+          PY
       - name: Run Android unit tests
         working-directory: tv/android
         run: ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:testDebugUnitTest
