@@ -111,5 +111,5 @@ body:
     attributes:
       label: 源码分析（选填）
       description: |
-        如果你用 AI Agent 分析过本仓库源码，请先安装 pstack（`npx skills add backnotprop/pstack`）并加载 poteto-mode，再贴出结论。
+        如果已分析过源码，请贴出经过核对的结论。
         结论要写到 file:line，并说明依据。只有猜测、没有对照代码的分析请不要贴。

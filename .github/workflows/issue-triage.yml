@@ -35,7 +35,8 @@ jobs:
               "platform:windows": { color: "0078d4", description: "Windows 桌面端" },
               "platform:macos": { color: "1d1d1f", description: "macOS 桌面端" },
               "platform:linux": { color: "fcc624", description: "Linux 桌面端" },
-              "platform:android-tv": { color: "3ddc84", description: "Android TV / 平板端" },
+              "platform:android": { color: "3ddc84", description: "Android 手机 / 平板端" },
+              "platform:android-tv": { color: "3ddc84", description: "Android TV 电视 / 投影端" },
               "mode:douyin": { color: "fe2c55", description: "抖音模式" },
               "mode:hongguo": { color: "ff5722", description: "红果短剧模式" },
               "mode:tiktok": { color: "25f4ee", description: "TikTok 模式" },
@@ -43,16 +44,45 @@ jobs:
               "mode:youtube": { color: "ff0000", description: "YouTube 模式" },
               "mode:renren": { color: "1e88e5", description: "人人视频模式" },
               "mode:mytv": { color: "7c4dff", description: "影视 / TVBox 模式" },
+              "mode:live": { color: "ff8c00", description: "聚合直播" },
+              "mode:ximalaya": { color: "f86442", description: "喜马拉雅听书 / 播客" },
+              "mode:plugin": { color: "8b5cf6", description: "插件市场与扩展插件" },
+              "area:window": { color: "5319e7", description: "小窗 / 分屏 / 多窗口" },
             };
 
-            function parseSections(md) {
+            const BUG_SECTIONS = new Set([
+              "提交前确认",
+              "应用版本",
+              "系统",
+              "系统版本和硬件",
+              "出问题的模式",
+              "复现步骤",
+              "实际发生了什么",
+              "你期望的结果",
+              "出现频率",
+              "诊断信息",
+              "源码分析（选填）",
+            ]);
+
+            const FEATURE_SECTIONS = new Set([
+              "提交前确认",
+              "涉及的模式",
+              "什么场景下需要它",
+              "希望它怎么工作",
+            ]);
+
+            function parseSections(md, expected) {
               const out = {};
               let cur = null;
               for (const line of md.split(/\r?\n/)) {
                 const m = line.match(/^###\s+(.+?)\s*$/);
                 if (m) {
-                  cur = m[1];
-                  out[cur] = [];
+                  if (!expected || expected.has(m[1])) {
+                    cur = m[1];
+                    out[cur] = [];
+                  } else if (cur !== null) {
+                    out[cur].push(line);
+                  }
                 } else if (cur !== null) {
                   out[cur].push(line);
                 }
@@ -69,15 +99,17 @@ jobs:
               return cleaned.length >= minLen;
             }
 
-            const sections = parseSections(body);
-            const combined = `${title}\n${sections["系统"] || ""}\n${sections["出问题的模式"] || ""}\n${sections["涉及的模式"] || ""}`;
+            const expected = existingLabels.has("bug") ? BUG_SECTIONS
+              : existingLabels.has("enhancement") ? FEATURE_SECTIONS : null;
+            const sections = parseSections(body, expected);
             const toAdd = new Set();
 
             const sysField = `${sections["系统"] || ""} ${title}`;
             if (/Windows/i.test(sysField)) toAdd.add("platform:windows");
             if (/macOS/i.test(sysField)) toAdd.add("platform:macos");
             if (/Linux/i.test(sysField)) toAdd.add("platform:linux");
-            if (/Android\s*TV|电视版|安卓\s*TV|平板/i.test(sysField)) toAdd.add("platform:android-tv");
+            if (/Android\s*TV|电视版|安卓\s*TV|投影/i.test(sysField)) toAdd.add("platform:android-tv");
+            else if (/Android|安卓|平板/i.test(sysField)) toAdd.add("platform:android");
 
             const modeField = `${sections["出问题的模式"] || ""} ${sections["涉及的模式"] || ""} ${title}`;
             if (/抖音|MyDouyin/i.test(modeField)) toAdd.add("mode:douyin");
@@ -87,6 +119,11 @@ jobs:
             if (/YouTube/i.test(modeField)) toAdd.add("mode:youtube");
             if (/人人|MyRenren/i.test(modeField)) toAdd.add("mode:renren");
             if (/MyTV|TVBox|影视/i.test(modeField)) toAdd.add("mode:mytv");
+
+            if (/聚合直播|MyLive/i.test(modeField)) toAdd.add("mode:live");
+            if (/喜马拉雅|MyXimalaya/i.test(modeField)) toAdd.add("mode:ximalaya");
+            if (/插件市场|扩展插件/i.test(modeField)) toAdd.add("mode:plugin");
+            if (/小窗|分屏|多窗口/i.test(title)) toAdd.add("area:window");
 
             const missing = [];
             const compactTitle = title.replace(/\s+/g, "");
