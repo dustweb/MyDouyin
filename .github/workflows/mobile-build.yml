@@ -61,6 +61,8 @@ jobs:
           PY
       - name: Run Android unit tests
         working-directory: tv/android
+        env:
+          JAVA_TOOL_OPTIONS: -Drobolectric.dependency.repo.url=https://maven-central.storage-download.googleapis.com/maven2/
         run: ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:testDebugUnitTest
       - name: Configure fixed mobile release signing key
         shell: bash
