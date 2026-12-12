@@ -65,9 +65,9 @@ jobs:
           assert 'material-icons-extended' not in src
           gradle.write_text(src.replace(original, original + '\n    implementation("androidx.compose.material:material-icons-extended")'))
           PY
-      - name: Run both short-video scale UI tests on baseline
+      - name: Run full Android test suite on pre-icon-change baseline
         working-directory: tv/android
-        run: ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:testDebugUnitTest --tests dev.margbug.mydouyin.tv.player.TouchShortVideoScaleUiTest
+        run: ./gradlew --console=plain -PmobileRevision="$GITHUB_RUN_NUMBER" :app:testDebugUnitTest
       - name: Log exact baseline test assertion
         if: always()
         run: |
