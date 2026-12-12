@@ -2,7 +2,7 @@ name: Android Mobile Build
 
 on:
   push:
-    branches: [mobile]
+    branches: [candidate/mobile-v0.3.10]
     paths:
       - 'tv/android/**'
       - 'cmd/tvcore/**'
@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: mobile-build-${{ github.ref }}
@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   arm64:
-    if: github.ref == 'refs/heads/mobile'
+    if: github.ref == 'refs/heads/candidate/mobile-v0.3.10'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -59,6 +59,13 @@ jobs:
           scripts/build-android-tv-core.sh --abi arm64-v8a
       - name: Test mobile update and upstream core contract
         run: go test ./internal/core -run 'TestMobile|TestVersionsCompare|TestLatestTVVersion|TestPickTVAsset' -count=1
+      - name: Run short Go tests across the upstream workspace
+        run: |
+          if ! ldconfig -p | grep 'libpangocairo-1\.0\.so\.0' >/dev/null || ! fc-list :lang=zh | grep . >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --no-install-recommends libpangocairo-1.0-0 fonts-wqy-microhei
+          fi
+          go test -short . ./internal/...
       - name: Prefer Google Cloud Maven Central mirror for Android CI
         run: |
           python3 - <<'PY'
@@ -83,8 +90,8 @@ jobs:
           set -euo pipefail
           umask 077
           if [[ -z "$MOBILE_SIGNING_BUNDLE" ]]; then
-            echo "::notice::Signing bundle is not configured; building a debug artifact only."
-            echo "BUILD_VARIANT=debug" >> "$GITHUB_ENV"
+            echo "::error::Signing bundle is required for candidate verification."
+            exit 1
           else
             python3 - <<'PY'
           import base64, hashlib, json, os, pathlib, re, subprocess, sys
@@ -182,24 +189,6 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 30
-      - name: Publish signed mobile release
-        if: env.BUILD_VARIANT == 'release' && github.ref == 'refs/heads/mobile'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="mobile-v$MOBILE_VERSION"
-          remote_head="$(git ls-remote origin refs/heads/mobile | cut -f1)"
-          if [[ "$remote_head" != "$GITHUB_SHA" ]]; then
-            echo "::notice::A newer source commit is available; skipping stale Release."
-            exit 0
-          fi
-          if gh release view "$tag" >/dev/null 2>&1; then
-            echo "Release $tag already exists; preserving the published APK on rerun."
-            exit 0
-          fi
-          gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "MyDouyin Mobile $MOBILE_VERSION" --notes "ARM64 Android mobile build. Independent application ID; retains upstream core." --latest
       - name: Remove temporary signing material
         if: always()
         shell: bash
