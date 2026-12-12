@@ -83,6 +83,7 @@ import dev.margbug.mydouyin.tv.ui.theme.AppThemeMode
 import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -2610,19 +2611,48 @@ class AppViewModel internal constructor(
 
     // ---------------------------------------------------------------- settings & accounts
 
+    private class SettingsWrites(val client: CoreClient, initial: TvSettings) {
+        var tail: Job? = null
+        var revision = 0L
+        var confirmed = initial
+        var applied = initial
+    }
+
+    private var settingsWrites: SettingsWrites? = null
+
     fun updateSettings(transform: (TvSettings) -> TvSettings) {
         val c = client ?: return
-        val prev = settings
-        val next = transform(prev)
+        val writes = settingsWrites?.takeIf { it.client === c }
+            ?: SettingsWrites(c, settings).also { settingsWrites = it }
+        val next = transform(settings)
+        val previous = writes.tail
+        val revision = ++writes.revision
         settings = next
-        viewModelScope.launch {
-            runCatching { c.saveSettings(next) }
-                .onSuccess { applySavedSettings(prev, it) }
-                .onFailure {
-                    if (settings == next) settings = prev
-                    showError(it)
+
+        // The endpoint replaces the whole settings snapshot. Order requests as well
+        // as responses, and never let an older response undo a newer on-screen choice.
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            previous?.join()
+            if (client !== c) return@launch
+            try {
+                writes.confirmed = c.saveSettings(next)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (client === c && revision == writes.revision) {
+                    applySavedSettings(writes.applied, writes.confirmed)
+                    writes.applied = writes.confirmed
+                    showError(error)
                 }
+                return@launch
+            }
+            if (client === c && revision == writes.revision) {
+                applySavedSettings(writes.applied, writes.confirmed)
+                writes.applied = writes.confirmed
+            }
         }
+        writes.tail = job
+        job.start()
     }
 
     private fun applySavedSettings(prev: TvSettings, saved: TvSettings) {
