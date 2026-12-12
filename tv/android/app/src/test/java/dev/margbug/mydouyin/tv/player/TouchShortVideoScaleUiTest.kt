@@ -38,6 +38,8 @@ import dev.margbug.mydouyin.tv.ui.CoreUi
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
 import dev.margbug.mydouyin.tv.ui.Page
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -47,6 +49,7 @@ import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -69,6 +72,7 @@ class TouchShortVideoScaleUiTest {
 
     private lateinit var server: MockWebServer
     private val savedSettings = CopyOnWriteArrayList<TvSettings>()
+    @Volatile private var beforeSettingsResponse: ((TvSettings) -> Unit)? = null
     private val createdVms = mutableListOf<AppViewModel>()
 
     @Before
@@ -84,6 +88,7 @@ class TouchShortVideoScaleUiTest {
                         val body = request.body.readUtf8()
                         val decoded = CoreJson.decodeFromString(TvSettings.serializer(), body)
                         savedSettings += decoded
+                        beforeSettingsResponse?.invoke(decoded)
                         MockResponse().setResponseCode(200).setBody(CoreJson.encodeToString(TvSettings.serializer(), decoded))
                     }
                     path == "/api/v1/auth/status" -> MockResponse().setResponseCode(200).setBody("""{"modes":{}}""")
@@ -256,6 +261,42 @@ class TouchShortVideoScaleUiTest {
             landscapeBounds.getValue(VideoScaleMode.CROP_ZOOM).width > landscapeBounds.getValue(VideoScaleMode.FIT_CENTER).width,
         )
         assertEquals(landscapeBounds.getValue(VideoScaleMode.CROP_ZOOM), landscapeBounds.getValue(VideoScaleMode.STRETCH_FILL))
+    }
+
+    @Test
+    fun rapidScaleChoicesPersistInOrderWithoutUndoingTheLatestSelection() {
+        val vm = createReadyVm()
+        val firstArrived = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondArrived = CountDownLatch(1)
+        beforeSettingsResponse = { saved ->
+            when (saved.shortVideoScale) {
+                VideoScaleMode.FIT_TOP -> {
+                    firstArrived.countDown()
+                    releaseFirst.await(10, TimeUnit.SECONDS)
+                }
+                VideoScaleMode.CROP_ZOOM -> secondArrived.countDown()
+                else -> Unit
+            }
+        }
+        composeRule.setContent { Box(Modifier.size(100.dp)) {} }
+        try {
+            composeRule.runOnIdle { vm.updateSettings { it.copy(shortVideoScale = VideoScaleMode.FIT_TOP) } }
+            composeRule.waitUntil(timeoutMillis = 5_000) { firstArrived.count == 0L }
+            composeRule.runOnIdle {
+                vm.updateSettings { it.copy(shortVideoScale = VideoScaleMode.CROP_ZOOM) }
+                assertEquals(VideoScaleMode.CROP_ZOOM, vm.settings.shortVideoScale)
+            }
+            assertFalse("A subsequent PUT must not overtake the first response", secondArrived.await(1, TimeUnit.SECONDS))
+        } finally {
+            releaseFirst.countDown()
+        }
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            ShadowLooper.idleMainLooper()
+            secondArrived.count == 0L
+        }
+        composeRule.runOnIdle { assertEquals(VideoScaleMode.CROP_ZOOM, vm.settings.shortVideoScale) }
+        assertEquals(listOf(VideoScaleMode.FIT_TOP, VideoScaleMode.CROP_ZOOM), savedSettings.map { it.shortVideoScale })
     }
 
     @Test
