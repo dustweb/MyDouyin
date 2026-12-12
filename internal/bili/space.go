@@ -50,7 +50,13 @@ type rawDynamicItem struct {
 				Type      string             `json:"type"`
 				Archive   *rawDynamicArchive `json:"archive"`
 				UGCSeason *rawDynamicArchive `json:"ugc_season"`
-				Opus      *struct {
+				PGC       *struct {
+					EPID    flexInt64 `json:"epid"`
+					Cover   string    `json:"cover"`
+					Title   string    `json:"title"`
+					SubType flexInt64 `json:"sub_type"`
+				} `json:"pgc"`
+				Opus *struct {
 					Title   string `json:"title"`
 					Summary *struct {
 						Text string `json:"text"`
@@ -140,7 +146,7 @@ func (it *rawDynamicItem) card(includeText bool) (Video, bool) {
 				origText = orig.Dynamic.Text
 			}
 			origPics = append(origPics, orig.Dynamic.Pictures...)
-		} else if orig.Cover != "" && orig.BVID == "" {
+		} else if orig.Cover != "" && orig.BVID == "" && orig.EPID == 0 {
 			origPics = []string{orig.Cover}
 		}
 		origBVID := orig.BVID
@@ -161,7 +167,7 @@ func (it *rawDynamicItem) card(includeText bool) (Video, bool) {
 			OrigCover:    origCover,
 			OrigLink:     origLink,
 		}
-		if orig.BVID == "" {
+		if orig.BVID == "" && orig.EPID == 0 {
 			if idStr != "" {
 				orig.Link = "https://t.bilibili.com/" + idStr
 			}
@@ -178,6 +184,18 @@ func (it *rawDynamicItem) card(includeText bool) (Video, bool) {
 	if major != nil {
 		if strings.Contains(major.Type, "LIVE") {
 			return Video{}, false
+		}
+		if ep := major.PGC; ep != nil && ep.EPID > 0 {
+			v.EPID = int64(ep.EPID)
+			v.Title = cmp.Or(cleanHTMLText(ep.Title), v.Owner.Name)
+			v.Cover = NormalizeImageURL(ep.Cover)
+			for _, category := range PGCCategories {
+				if category.ID == int(ep.SubType) {
+					v.TName = category.Name
+					break
+				}
+			}
+			return v, true
 		}
 		if arc := cmp.Or(major.Archive, major.UGCSeason); arc != nil && strings.TrimSpace(arc.BVID) != "" {
 			v.AID = int64(arc.AID)
@@ -265,13 +283,32 @@ func (c *Client) DynamicVideos(ctx context.Context, q DynamicQuery) (DynamicPage
 	if err := c.requireLogin(); err != nil {
 		return DynamicPage{}, err
 	}
+	// A mixed feed page can contain only posts hidden by the 视频 filter.
+	seen := make(map[string]bool)
+	for {
+		seen[q.Offset] = true
+		page, err := c.dynamicPage(ctx, q)
+		if err != nil || q.All || len(page.Items) > 0 || !page.HasMore {
+			return page, err
+		}
+		if seen[page.NextOffset] {
+			page.HasMore = false
+			return page, nil
+		}
+		q.Offset = page.NextOffset
+	}
+}
+
+func (c *Client) dynamicPage(ctx context.Context, q DynamicQuery) (DynamicPage, error) {
 	offset := strings.TrimSpace(q.Offset)
+	// The server's video filter excludes followed series. Keep episodes and
+	// UP videos in feed order and filter non-video cards locally (#589).
 	params := map[string]string{
-		"type":            "video",
+		"type":            "all",
 		"timezone_offset": "-480",
 	}
-	if q.All {
-		params["type"] = "all"
+	if !q.All && q.MID > 0 {
+		params["type"] = "video"
 	}
 	if q.MID > 0 {
 		params["host_mid"] = strconv.FormatInt(q.MID, 10)
@@ -294,7 +331,7 @@ func (c *Client) DynamicVideos(ctx context.Context, q DynamicQuery) (DynamicPage
 	includeText := q.All && q.IncludeText
 	out := make([]Video, 0, len(payload.Items))
 	for i := range payload.Items {
-		if v, ok := payload.Items[i].card(includeText); ok && (q.All || v.BVID != "") {
+		if v, ok := payload.Items[i].card(includeText); ok && (q.All || v.BVID != "" || v.EPID > 0) {
 			out = append(out, v)
 		}
 	}
@@ -501,45 +538,44 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 	if page < 1 {
 		page = 1
 	}
-	params := map[string]string{
-		"media_id": strconv.FormatInt(folderID, 10),
-		"pn":       itoa(page),
-		"ps":       "20",
-		"platform": "web",
-	}
-	data, _, err := c.getAPI(ctx, "/x/v3/fav/resource/list", params, false, defaultReferer)
+	p, err := c.collectionPage(ctx, Collection{ID: folderID}, 0, page)
 	if err != nil {
 		return nil, false, err
 	}
-	var payload struct {
-		HasMore bool `json:"has_more"`
-		Medias  []struct {
-			ID       flexInt64 `json:"id"`
-			BVID     string    `json:"bvid"`
-			Title    string    `json:"title"`
-			Cover    string    `json:"cover"`
-			Intro    string    `json:"intro"`
-			Duration flexInt64 `json:"duration"`
-			PubTime  flexInt64 `json:"pubtime"`
-			Attr     flexInt64 `json:"attr"` // non-zero bit 0/9 indicates invalid/deleted video
-			Upper    struct {
-				MID  flexInt64 `json:"mid"`
-				Name string    `json:"name"`
-				Face string    `json:"face"`
-			} `json:"upper"`
-			CntInfo struct {
-				Play    flexInt64 `json:"play"`
-				Danmaku flexInt64 `json:"danmaku"`
-				Collect flexInt64 `json:"collect"`
-			} `json:"cnt_info"`
-		} `json:"medias"`
-	}
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, false, err
-	}
+	return p.videos(), p.more((page-1)*20 + len(p.Medias)), nil
+}
+
+type favPage struct {
+	Info    rawCollection `json:"info"`
+	HasMore *flexBool     `json:"has_more"`
+	Medias  []struct {
+		ID       flexInt64 `json:"id"`
+		CID      flexInt64 `json:"cid"`
+		BVID     string    `json:"bvid"`
+		LegacyBV string    `json:"bv_id"`
+		Title    string    `json:"title"`
+		Cover    string    `json:"cover"`
+		Intro    string    `json:"intro"`
+		Duration flexInt64 `json:"duration"`
+		PubTime  flexInt64 `json:"pubtime"`
+		Attr     flexInt64 `json:"attr"` // non-zero bit 0/9 indicates invalid/deleted video
+		Upper    struct {
+			MID  flexInt64 `json:"mid"`
+			Name string    `json:"name"`
+			Face string    `json:"face"`
+		} `json:"upper"`
+		CntInfo struct {
+			Play    flexInt64 `json:"play"`
+			Danmaku flexInt64 `json:"danmaku"`
+			Collect flexInt64 `json:"collect"`
+		} `json:"cnt_info"`
+	} `json:"medias"`
+}
+
+func (payload favPage) videos() []Video {
 	out := make([]Video, 0, len(payload.Medias))
 	for _, m := range payload.Medias {
-		bvid := strings.TrimSpace(m.BVID)
+		bvid := strings.TrimSpace(cmp.Or(m.BVID, m.LegacyBV))
 		if m.ID <= 0 && bvid == "" {
 			continue
 		}
@@ -554,6 +590,7 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 		}
 		out = append(out, Video{
 			AID:      int64(m.ID),
+			CID:      int64(m.CID),
 			BVID:     bvid,
 			Title:    title,
 			Cover:    NormalizeImageURL(m.Cover),
@@ -573,7 +610,7 @@ func (c *Client) FavResources(ctx context.Context, folderID int64, page int) ([]
 			},
 		})
 	}
-	return out, payload.HasMore && len(payload.Medias) > 0, nil
+	return out
 }
 
 // WatchLater fetches the signed-in user's "稍后再看" queue (/x/v2/history/toview).

@@ -276,6 +276,7 @@ type DislikeReason struct {
 // Video represents one Bilibili video card or archive metadata.
 type Video struct {
 	AID            int64
+	EPID           int64 // followed episode in the dynamic feed
 	BVID           string
 	CID            int64
 	Title          string
@@ -646,6 +647,11 @@ type LiveQuality struct {
 	Label string
 }
 
+type LiveFormat struct {
+	Format string // flv, fmp4 or ts
+	Codec  string
+}
+
 // LivePlayback holds resolved HLS/stream URLs for a live room.
 type LivePlayback struct {
 	RoomID          int64
@@ -659,6 +665,7 @@ type LivePlayback struct {
 	QualityLabel    string
 	AcceptQualities []LiveQuality
 	URLs            []string
+	Formats         map[string]LiveFormat // keyed by stream URL
 	MediaHeaders    map[string]string
 }
 
@@ -760,6 +767,22 @@ type WatchProgress struct {
 	Kind           int // the season's season_type, for a Bangumi episode
 	Progress       time.Duration
 	Duration       time.Duration
+}
+
+// Collection is a subscribed UGC season or another user's favorite folder.
+type Collection struct {
+	ID           int64
+	Season       bool
+	Title, Cover string
+	Owner        Author
+	Count        int
+}
+
+// CollectionService extends Service for clients that browse subscriptions.
+type CollectionService interface {
+	Service
+	CollectedFolders(ctx context.Context) ([]Collection, error)
+	CollectionVideos(ctx context.Context, collection Collection) (Collection, []Video, error)
 }
 
 // Service defines the Bilibili operations consumed by the UI layer.

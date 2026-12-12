@@ -20,6 +20,7 @@ func (a *app) hgView(c *ui.Context) {
 	h.trackWaterfall = a.hgTrackWaterfallValue()
 	a.hgEnsureActiveLoaded()
 	a.hgAutoSyncTick(c)
+	a.hgUpdateTick(c, false)
 
 	_, winH := a.roomSize(c)
 	ui.Box(c.Key("hg-root")).Fill().Children(func() {
@@ -74,7 +75,9 @@ func (a *app) hgView(c *ui.Context) {
 				})
 			})
 		})
+		a.renderDockBackToTop(c)
 	})
+	a.hgShareDialog(c, h)
 }
 
 func (a *app) hgInitErrorView(c *ui.Context, h *hgApp) {
@@ -120,7 +123,9 @@ func (a *app) hgDock(c *ui.Context, h *hgApp, winH float32) {
 		ui.Box(c.Key("hg-div-hist")).Height(1).Margin(2, 10).Background(pal.hairline)
 		for _, it := range items {
 			dot := ""
-			if it.root == hgRootTrack && h.res != nil {
+			if it.root == hgRootTrack && h.updates.unread > 0 {
+				dot = fmt.Sprintf("%d 部追剧有更新", h.updates.unread)
+			} else if it.root == hgRootTrack && h.res != nil {
 				if n := h.res.UnreadOnlineCount(); n > 0 {
 					dot = fmt.Sprintf("%d 部预约已上线", n)
 				}
@@ -468,6 +473,7 @@ func (a *app) hgRankView(c *ui.Context, h *hgApp) {
 		}
 		return row
 	}
+	a.registerBackToTopList(&h.rankList)
 	ui.List(c.Key("hg-rank-list:"+h.rankContent+":"+h.rankBoard), &h.rankList, totalRows, func(row int) {
 		if row >= nItems-3 && h.rankHasMore && !h.rankLoading && h.rankErr.Kind == hg.ErrKindNone {
 			a.hgLoadRank(false)
@@ -765,6 +771,18 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 	}
 	if !cache.initialized || cache.watch != watch {
 		allFavs := hgMergedFavoritesWithFanqie(h, fqFavs)
+		for i, e := range allFavs {
+			s := h.updates.byID[e.SeriesID]
+			allFavs[i].EpisodeCount = max(e.EpisodeCount, s.LatestEpisodes)
+			allFavs[i].update = s.badge()
+		}
+		// Grouping uses the first member as its open target. Prefer an updated season.
+		slices.SortStableFunc(allFavs, func(x, y hgTrackEntry) int {
+			if (x.update == "") == (y.update == "") {
+				return 0
+			}
+			return onOff(x.update != "", -1, 1)
+		})
 		var counts [3]int
 		counts[hgFavSourceAll] = len(allFavs)
 		for _, e := range allFavs {
@@ -821,11 +839,16 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 	}
 	au := &h.auth
 	ui.Row(c.Key("hg-track-tabs")).Height(42).Padding(0, 24+barGutter, 0, 24).Gap(24).AlignItems(ui.Center).Children(func() {
-		if a.hgUnderlineTab(c, "track-fav", label("我的追剧", favTotal), tab == 0) {
-			tab, h.trackTab, h.trackPicked = 0, 0, true
-			h.trackList = ui.ListState{}
-			h.trackWaterfallList = ui.ListState{}
-		}
+		ui.Row(c.Key("hg-fav-tab")).Gap(5).AlignItems(ui.Center).Children(func() {
+			if a.hgUnderlineTab(c, "track-fav", label("我的追剧", favTotal), tab == 0) {
+				tab, h.trackTab, h.trackPicked = 0, 0, true
+				h.trackList = ui.ListState{}
+				h.trackWaterfallList = ui.ListState{}
+			}
+			if n := h.updates.unread; n > 0 {
+				ui.Box(c.Key("hg-fav-dot")).Size(8, 8).Radius(4).Background(ui.Hex("#dc3348")).Label(tl(fmt.Sprintf("%d 部追剧有更新", n)))
+			}
+		})
 		if a.hgUnderlineTab(c, "track-recent", label("最近观看", len(recent)), tab == 1) {
 			tab, h.trackTab, h.trackPicked = 1, 1, true
 			h.trackList = ui.ListState{}
@@ -888,6 +911,11 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 			}
 		}
 		ui.Spacer(c)
+		if tab == 0 && favTotal > 0 {
+			if ui.Button(c.Key("hg-track-check"), tl(onOff(h.updates.busy, "检查中…", "检查更新"))).Disabled(h.updates.busy).Clicked() {
+				a.hgUpdateTick(c, true)
+			}
+		}
 		a.hgTrackLayoutToggle(c, h)
 	})
 	if showSource {
@@ -933,6 +961,7 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 		}
 		return row
 	}
+	a.registerBackToTopList(&h.trackList)
 	ui.List(c.Key(fmt.Sprintf("hg-track-list:%d:%d:%d", tab, h.trackSourceFilter, h.trackFilter)), &h.trackList, len(groups), func(row int) {
 		g := groups[row]
 		if g.MultiSeason() {
@@ -943,6 +972,7 @@ func (a *app) hgTrackView(c *ui.Context, h *hgApp) {
 		s := e.series()
 		onlyHere := au.signedIn && e.InLocal && !e.InCloud
 		meta := func() {
+			hgUpdateBadge(c, e)
 			if tab == 0 {
 				if badge, tone := hgFavSourceBadge(e, showSource); badge != "" {
 					hgTag(c, badge, tone)
@@ -1249,6 +1279,7 @@ func (a *app) hgDetailView(c *ui.Context, h *hgApp, p *hgPage) {
 						a.hgToggleFavorite(p.series)
 					}
 					hgFollowCount(c, p.series.FollowCount, 13.5, pal.muted)
+					a.hgShareButton(c, "hg-detail-share", s, 0)
 
 					if !(s.IsUpcoming() && len(p.episodes) == 0) {
 						a.hgDetailDownloadButtons(c, p)
@@ -1476,6 +1507,7 @@ func (a *app) hgSeriesGrid(c *ui.Context, h *hgApp, key string, l *hgSeriesList,
 		}
 		return row
 	}
+	a.registerBackToTopList(&l.list)
 	ui.List(c.Key("hg-grid:"+key), &l.list, totalRows, func(row int) {
 		if row >= nCardRows-2 && l.hasMore && !l.loading && l.err.Kind == hg.ErrKindNone && onMore != nil {
 			onMore()

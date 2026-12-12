@@ -99,7 +99,7 @@ func (p *fakeLiveVideoPlayer) isClosed() bool {
 func (p *fakeLiveVideoPlayer) isMuted() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.muted
+	return p.muted || p.volume == 0
 }
 
 func (p *fakeLiveVideoPlayer) setErr(err error) {
@@ -447,7 +447,7 @@ func TestMyLivePasteToWatchAutoGroupAndShelfActions(t *testing.T) {
 	}
 	env.settle()
 
-	cell0 := &env.a.ml.cells[0]
+	cell0 := env.a.ml.cells[0]
 	if cell0.platform != livepkg.PlatformHuya || cell0.roomID != "660000" || cell0.pl.vp == nil || !cell0.pl.vp.Playing() {
 		t.Fatalf("hy:660000 did not immediately play in slot 0: platform=%q room=%q vp=%v", cell0.platform, cell0.roomID, cell0.pl.vp)
 	}
@@ -509,6 +509,117 @@ func TestMyLivePasteToWatchAutoGroupAndShelfActions(t *testing.T) {
 	env.a.liveDeleteGroup("CS2")
 	if slices.Contains(env.a.ml.follows.CustomGroups(), "CS2") {
 		t.Fatalf("deleted group CS2 still present: %v", env.a.ml.follows.CustomGroups())
+	}
+}
+
+func TestLiveHubDanmakuIgnoresVideoClear(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	a := env.a
+	a.now = nil
+	a.clear = true
+	a.switchMode(modeLive)
+	env.settle()
+	cell := a.ml.cells[0]
+	cell.platform, cell.roomID, cell.state = livepkg.PlatformBili, "6", livepkg.StateLive
+	a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{Text: "直播弹幕", Color: 0xff00ff, Mode: 5})
+	env.tt.Advance(time.Second)
+	for _, on := range []bool{true, false} {
+		cell.danmakuOn = on
+		env.tt.Frame()
+		img := env.tt.Image()
+		pixels := 0
+		for i := 0; i < len(img.Pix); i += 4 {
+			if img.Pix[i] > 180 && img.Pix[i+1] < 90 && img.Pix[i+2] > 180 {
+				pixels++
+			}
+		}
+		if !a.clear || (pixels > 20) != on {
+			t.Fatalf("clear=%v danmaku=%v magenta pixels=%d", a.clear, on, pixels)
+		}
+	}
+}
+
+func TestLiveHubCloseCellCompactsPlayingGrid(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	env.backend.dmFeeds["huya:104"] = []livepkg.DanmakuMsg{{Text: "第四路"}}
+	a := env.a
+	a.switchMode(modeLive)
+	l := a.ml
+	var streams [4]*fakeLiveVideoPlayer
+	for i, id := range []string{"101", "102", "103", "104"} {
+		a.liveOpenRoomInSlot(i, livepkg.PlatformHuya, id, "", "", "", "")
+		env.settle()
+		streams[i] = env.lastPlayer()
+	}
+	a.liveSetCellVolume(l, 3, 0.45)
+	a.liveToggleSolo(3)
+	for _, step := range []struct {
+		close  int
+		layout liveGridLayout
+		keep   []int
+	}{
+		{1, liveLayout1Plus2, []int{0, 2, 3}},
+		{1, liveLayout1x2, []int{0, 3}},
+		{0, liveLayout1x1, []int{3}},
+	} {
+		closed := l.cells[step.close].pl.vp.(*fakeLiveVideoPlayer)
+		if step.layout == liveLayout1x1 {
+			if err := env.tt.Click("关闭画面"); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			a.liveCloseCell(step.close)
+		}
+		env.settle()
+		last := len(step.keep) - 1
+		if !closed.isClosed() || l.layout != step.layout || l.focusedSlot != last || l.soloSlot != last {
+			t.Fatalf("want %s, got %s closed=%v focus=%d solo=%d", step.layout, l.layout, closed.isClosed(), l.focusedSlot, l.soloSlot)
+		}
+		for i, orig := range step.keep {
+			if l.cells[i].pl.vp != streams[orig] || !streams[orig].Playing() || streams[orig].isMuted() != (i != last) {
+				t.Fatalf("%s slot %d lost stream %d or solo audio", l.layout, i, orig)
+			}
+		}
+		if calls := env.backend.resolveCount(livepkg.PlatformHuya, "104"); l.cells[last].volume != 0.45 || calls != 1 {
+			t.Fatalf("last room volume=%v resolves=%d", l.cells[last].volume, calls)
+		}
+		if !l.cells[last].wsOnline || len(l.cells[last].bullets) != 1 {
+			t.Fatal("danmaku connection dropped or replayed the initial message")
+		}
+		shot(t, env.tt, string(l.layout)+".png")
+	}
+	if err := env.tt.Click("1x2"); err != nil {
+		t.Fatal(err)
+	}
+	env.settle()
+	if l.layout != liveLayout1x2 || l.cells[1].hasRoom() || l.targetPlaySlot() != 1 {
+		t.Fatal("manual expansion did not leave an empty slot for the next room")
+	}
+	a.liveOpenRoomInSlot(1, livepkg.PlatformHuya, "105", "", "", "", "")
+	env.settle()
+	a.liveToggleMaximize(1)
+	a.liveCloseCell(1)
+	if l.layout != liveLayout1x1 || l.maximizedSlot != -1 || l.focusedSlot != 0 || l.cells[0].pl.vp != streams[3] {
+		t.Fatal("closing the maximized second room did not restore the first room")
+	}
+}
+
+func TestLiveHubCloseWhileNextRoomConnects(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	env.backend.dmFeeds["huya:102"] = []livepkg.DanmakuMsg{{Text: "第二路"}}
+	a := env.a
+	a.switchMode(modeLive)
+	a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "101", "", "", "", "")
+	env.settle()
+	a.liveOpenRoomInSlot(1, livepkg.PlatformHuya, "102", "", "", "", "")
+	a.liveCloseCell(0)
+	env.settle()
+	cell := a.ml.cells[0]
+	if a.ml.layout != liveLayout1x1 || cell.roomID != "102" || cell.pl.vp == nil || !cell.pl.vp.Playing() || !cell.muted {
+		t.Fatal("pending stream did not follow the remaining room to slot 0")
+	}
+	if len(cell.bullets) != 1 || cell.bullets[0].Text != "第二路" || env.backend.resolveCount(livepkg.PlatformHuya, "102") != 1 {
+		t.Fatal("pending danmaku was lost or the room reconnected")
 	}
 }
 
@@ -622,7 +733,7 @@ func TestMyLiveQuadGridSoloAudioFocusMaximizeAndChat(t *testing.T) {
 	}
 
 	// Verify colored danmaku bullets with distinct monotonic Seq and direct danmaku sending on Bilibili (slot 2).
-	biliCell := &env.a.ml.cells[2]
+	biliCell := env.a.ml.cells[2]
 	if len(biliCell.bullets) != 2 || biliCell.bullets[0].Seq == biliCell.bullets[1].Seq ||
 		biliCell.bullets[0].Color != 0x00ff88 || biliCell.bullets[1].Mode != 5 {
 		t.Fatalf("unexpected danmaku bullets: %+v", biliCell.bullets)
@@ -637,6 +748,29 @@ func TestMyLiveQuadGridSoloAudioFocusMaximizeAndChat(t *testing.T) {
 	env.settle()
 	if len(env.backend.sentDanmaku) != 1 || env.backend.sentDanmaku[0] != "6:干杯 MyLive!" {
 		t.Fatalf("sentDanmaku = %v, want [6:干杯 MyLive!]", env.backend.sentDanmaku)
+	}
+}
+
+func TestMyLiveBiliSelectedLineAndFailover(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	const hls, flv, backup = "https://a/live.m3u8", "https://b/live.flv", "https://c/live.m3u8"
+	env.backend.plans["bilibili:6"] = livepkg.StreamPlan{
+		Platform: livepkg.PlatformBili, RoomID: "6", State: livepkg.StateLive, HlsURL: hls, FlvURL: flv,
+		Lines: []livepkg.Line{{URL: flv, Protocol: "flv"}, {URL: hls, Protocol: "hls", Active: true}, {URL: backup, Protocol: "hls", Label: "线路 3"}},
+	}
+	env.a.switchMode(modeLive)
+	env.a.liveOpenRoomInSlot(0, livepkg.PlatformBili, "6", "", "", "", "")
+	env.settle()
+	cell := env.a.ml.cells[0]
+	if cell.activeURL != hls {
+		t.Fatalf("selected line ignored, playing %q", cell.activeURL)
+	}
+	env.advance(10 * time.Second)
+	env.failURL[flv] = errors.New("CDN unavailable")
+	cell.pl.vp.(*fakeLiveVideoPlayer).setErr(errors.New("decoder failed"))
+	env.advance(100 * time.Millisecond)
+	if cell.activeURL != backup || cell.errMsg != "" || cell.lineShown() != "线路 3" {
+		t.Fatalf("backup line = %q (%s), error = %q", cell.activeURL, cell.lineShown(), cell.errMsg)
 	}
 }
 
@@ -662,7 +796,7 @@ func TestMyLiveHEVCToH264AndHLSStreamFallback(t *testing.T) {
 		env.a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "660000", "", "", "", "")
 		env.settle()
 
-		cell := &env.a.ml.cells[0]
+		cell := env.a.ml.cells[0]
 		if cell.activeURL != h264URL || cell.fallbackStage != 1 || !cell.forceFlvFallback {
 			t.Fatalf("expected H.264 FLV fallback: url=%q stage=%d force=%v", cell.activeURL, cell.fallbackStage, cell.forceFlvFallback)
 		}
@@ -697,7 +831,7 @@ func TestMyLiveHEVCToH264AndHLSStreamFallback(t *testing.T) {
 		env.a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "770000", "", "", "", "")
 		env.settle()
 
-		cell := &env.a.ml.cells[0]
+		cell := env.a.ml.cells[0]
 		firstVP, _ := cell.pl.vp.(*fakeLiveVideoPlayer)
 		if firstVP == nil || cell.activeURL != hevcURL {
 			t.Fatalf("initial stream = %q, want %q", cell.activeURL, hevcURL)
@@ -722,7 +856,7 @@ func TestMyLivePauseAndOcclusionBandwidthSuspend(t *testing.T) {
 	env.a.liveOpenRoomInSlot(1, livepkg.PlatformDouyu, "2002", "", "", "", "")
 	env.settle()
 
-	cell0 := &env.a.ml.cells[0]
+	cell0 := env.a.ml.cells[0]
 	vp0 := cell0.pl.vp.(*fakeLiveVideoPlayer)
 	resolvesBefore := env.backend.resolveCount(livepkg.PlatformHuya, "1001")
 
@@ -761,7 +895,7 @@ func TestMyLivePauseAndOcclusionBandwidthSuspend(t *testing.T) {
 	}
 
 	// 2. Occluded + muted cell >8s suspends stream AND danmaku WebSocket; unmuting via Solo wakes it immediately!
-	cell1 := &env.a.ml.cells[1]
+	cell1 := env.a.ml.cells[1]
 	vp1 := cell1.pl.vp.(*fakeLiveVideoPlayer)
 	if !env.a.liveEffectiveCellMuted(env.a.ml, 1) || env.backend.activeDanmakuCount(livepkg.PlatformDouyu, "2002") != 1 {
 		t.Fatalf("pre-occlusion cell1 muted=%v dm=%d", env.a.liveEffectiveCellMuted(env.a.ml, 1), env.backend.activeDanmakuCount(livepkg.PlatformDouyu, "2002"))
@@ -1598,9 +1732,22 @@ func TestMyLiveVolumeBoost300AndNoHeadroomCut(t *testing.T) {
 	if got := getVol(); got != 3.0 {
 		t.Fatalf("player volume at 300%% = %v, want 3.0", got)
 	}
+	env.tt.Move(650, 700)
+	env.settle()
+	mute, found := env.tt.Find("静音")
+	fit, ok := env.tt.Find("铺满去黑边")
+	if !ok {
+		fit, ok = env.tt.Find("适应画面")
+	}
+	pause, playing := env.tt.Find("暂停播放")
+	if !found || !ok || !playing || mute.X < (pause.X+fit.X)/2 || mute.X+mute.W > fit.X || fit.X-mute.X-mute.W > 8 || mute.Y+mute.H/2 != pause.Y+pause.H/2 {
+		t.Fatalf("volume must be just before fit on the right: mute=%v fit=%v play=%v", mute, fit, pause)
+	}
+	shot(t, env.tt, "live-bar.png")
+	env.tt.Move(mute.X+mute.W/2, mute.Y+mute.H/2)
 	env.tt.Frame()
 	if _, ok := env.tt.Find("300%"); !ok {
-		t.Fatal("expected 300% indicator on cell toolbar")
+		t.Fatal("expected 300% on hover")
 	}
 
 	// Lower global pane gain to 40% (0.4): at 250% cell boost, effective gain
@@ -1615,20 +1762,39 @@ func TestMyLiveVolumeBoost300AndNoHeadroomCut(t *testing.T) {
 
 	// Mute and unmute preserves boosted volume (250%), not clobbered back to 100%.
 	env.a.setVolume(1.0, false)
-	env.a.liveToggleCellMute(0)
+	env.tt.Frame()
+	if err := env.tt.Click("静音"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
+	if !fp.Playing() || env.a.ml.cells[0].paused || fp.muted {
+		t.Fatal("mute must silence audio without triggering the engine's reduced-motion pause")
+	}
 	if !fp.isMuted() || getVol() != 0 {
 		t.Fatalf("muted state mismatch: muted=%v vol=%v", fp.isMuted(), getVol())
 	}
-	env.a.liveToggleCellMute(0)
+	if err := env.tt.Click("取消静音"); err != nil {
+		t.Fatal(err)
+	}
+	env.tt.Frame()
 	if fp.isMuted() || env.a.ml.cells[0].volume != 2.5 || getVol() != 2.5 {
 		t.Fatalf("unmute did not restore 250%%: muted=%v cellVol=%v playerVol=%v", fp.isMuted(), env.a.ml.cells[0].volume, getVol())
 	}
 
-	// Open volume popover and click the quick 100% reset button.
-	if err := env.tt.Click("调节本窗音量"); err != nil {
-		t.Fatalf("open volume popover: %v", err)
-	}
+	env.tt.Advance(time.Second)
 	env.tt.Frame()
+	slider, ok := env.tt.Find("画面音量")
+	if !ok || slider.H <= slider.W || slider.Y+slider.H > mute.Y {
+		t.Fatalf("expected a vertical slider above the speaker, got %v", slider)
+	}
+	shot(t, env.tt, "live-volume.png")
+	x := slider.X + slider.W/2
+	env.tt.Move(x, slider.Y+slider.H/2)
+	env.tt.ClickAt(x, slider.Y+slider.H/2)
+	env.tt.Frame()
+	if got := getVol(); got != 1.5 {
+		t.Fatalf("halfway up the slider: got %v, want 150%%", got)
+	}
 	if err := env.tt.Click("重置为 100%"); err != nil {
 		t.Fatalf("click 100%% reset: %v", err)
 	}

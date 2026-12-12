@@ -1,6 +1,7 @@
 package dy
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -551,11 +552,17 @@ func (v verifyRT) RoundTrip(*http.Request) (*http.Response, error) {
 	return &http.Response{StatusCode: 200, Status: "200 OK", Header: h, Body: io.NopCloser(strings.NewReader(""))}, nil
 }
 
-// An answer held back for Douyin's verification is ErrVerify. Replies held
-// back from the client are asked of the page, which may have passed the
-// verification in a run before (#256): its answer comes without the
-// verification shown, and the page is asked from then on, the client not.
-// Held back in the page too, they are ErrVerify, for the app to show it.
+type verifiedWeb struct{ *fakeWeb }
+
+func (w verifiedWeb) EvalVerified(ctx context.Context, js string) ([]byte, error) {
+	return w.fakeWeb.Eval(ctx, js)
+}
+
+func (w verifiedWeb) Eval(context.Context, string) ([]byte, error) {
+	return nil, errors.New("comment read tried to open a new page")
+}
+
+// Only a completed verification authorizes use of the existing page.
 func TestVerifyHeldBack(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("HOME", dir) // the guard material and cookies are the user's
@@ -570,21 +577,18 @@ func TestVerifyHeldBack(t *testing.T) {
 		t.Fatalf("held back, no page: %v", err)
 	}
 	w := &fakeWeb{replies: []string{reply(`{"status_code":0,"comments":[{"cid":"r1","text":"回复一"}],"cursor":1,"has_more":0}`)}}
-	c.SetWeb(w)
-	sent := n
+	c.SetWeb(verifiedWeb{w})
+	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 0 {
+		t.Fatalf("unverified: err=%v, page calls=%d", err, len(w.scripts))
+	}
+	c.KeepReplyPage()
 	rs, err := c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "回复一" || n != sent+1 || !strings.Contains(w.scripts[0], "/comment/list/reply/") {
-		t.Fatalf("passed in the page before: %v %v, the client asked %d times", rs, err, n-sent)
+	if err != nil || len(rs) != 1 || rs[0].Text != "回复一" || len(w.scripts) != 1 {
+		t.Fatalf("verified: %v %v, page calls=%d", rs, err, len(w.scripts))
 	}
-	sent = n
-	if _, err := c.Replies("1", "3")(); err != nil || n != sent || len(w.scripts) != 2 {
-		t.Fatalf("next replies: %v, the client asked %d times, the page %d", err, n-sent, len(w.scripts))
-	}
-
 	c.ResetReplyPage()
-	w.replies, w.scripts = []string{`{"http":200,"text":"","verify":true}`}, nil
 	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 1 {
-		t.Fatalf("held back in the page too: %v, the page asked %d times", err, len(w.scripts))
+		t.Fatalf("closed page reopened: err=%v, page calls=%d", err, len(w.scripts))
 	}
 }
 
@@ -831,6 +835,83 @@ type funcRT func(*http.Request) (*http.Response, error)
 
 func (f funcRT) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+const videoDetailReply = `{"aweme_detail":{"aweme_id":"42","video":{"play_addr":{"url_list":["https://cdn/aweme/v1/play/42"]}}}}`
+
+func TestVideoUsesVerifiedPage(t *testing.T) {
+	n := 0
+	c := &Client{http: &http.Client{Transport: verifyRT{&n}}, signer: sign.New(ua), configDir: t.TempDir()}
+	c.login.Store(&login{cookie: "sessionid=test"})
+	web := &fakeWeb{replies: []string{reply(videoDetailReply), `{"http":403}`}}
+	c.SetWeb(web)
+	if _, err := c.Video("42"); !errors.Is(err, ErrVerify) || len(web.scripts) != 0 {
+		t.Fatalf("unverified page: %v, calls=%d", err, len(web.scripts))
+	}
+	c.KeepReplyPage()
+	if v, err := c.Video("42"); err != nil || v.ID != "42" || len(web.scripts) != 1 {
+		t.Fatalf("verified page: %v, calls=%d", err, len(web.scripts))
+	}
+	_, err := c.Video("42")
+	if denied, ok := errors.AsType[*VideoForbiddenError](err); !ok || !denied.SignedIn {
+		t.Fatalf("page refused: %v", err)
+	}
+}
+
+func TestVideoRefreshesOnlyGuestDeviceOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		status                  int
+		verify, signed, blocked bool
+	}{
+		{name: "403", status: 403},
+		{name: "empty", status: 200},
+		{name: "verify", status: 200, verify: true},
+		{name: "still forbidden", status: 403, blocked: true},
+		{name: "signed in", status: 403, signed: true, blocked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			requests, registrations := 0, 0
+			c := &Client{configDir: t.TempDir(), signer: sign.New(ua)}
+			initial := "ttwid=old"
+			if tc.signed {
+				initial += "; sessionid=test"
+			}
+			c.login.Store(&login{cookie: initial})
+			c.http = &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
+				h := make(http.Header)
+				status, body := 200, ""
+				switch r.URL.Path {
+				case "/ttwid/union/register/":
+					registrations++
+					h.Set("Set-Cookie", "ttwid=new; Path=/")
+				case "/aweme/v1/web/aweme/detail/":
+					requests++
+					if requests == 1 || tc.blocked {
+						status = tc.status
+						if tc.verify {
+							h.Set("X-Vc-Bdturing-Parameters", "verify")
+						}
+					} else if r.Header.Get("Cookie") == "ttwid=new" {
+						body = videoDetailReply
+					}
+				default:
+					return nil, fmt.Errorf("unexpected path %s", r.URL.Path)
+				}
+				return &http.Response{StatusCode: status, Status: http.StatusText(status), Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			v, err := c.Video("42")
+			if tc.signed {
+				if registrations != 0 || requests != 1 || c.cookies().cookie != initial || err == nil {
+					t.Fatalf("account changed or retried: registrations=%d requests=%d err=%v", registrations, requests, err)
+				}
+				return
+			}
+			if registrations != 1 || requests != 2 || (err != nil) != tc.blocked || !tc.blocked && v.PlayURL != "https://cdn/aweme/v1/play/42" {
+				t.Fatalf("registrations=%d requests=%d video=%s err=%v", registrations, requests, v.ID, err)
+			}
+		})
+	}
+}
+
 func TestCheckLogin(t *testing.T) {
 	var gotQuery, gotCookie, gotUIFID string
 	var body string
@@ -913,11 +994,11 @@ func TestRepliesRecoverAfterCooldownAndReset(t *testing.T) {
 		replies: []string{reply(`{"status_code":0,"comments":[{"cid":"r1","text":"网页回复"}],"cursor":1,"has_more":0}`)},
 		cookies: []Cookie{{Name: "sessionid", Value: "s"}, {Name: "msToken", Value: "fresh_token"}},
 	}
-	c.SetWeb(w)
+	c.SetWeb(verifiedWeb{w})
 	c.KeepReplyPage() // the page passed Douyin's verification
 
 	rs, err := c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "网页回复" || directCalls != 0 || len(w.scripts) != 1 {
+	if err != nil || len(rs) != 1 || rs[0].Text != "网页回复" || directCalls != 1 || len(w.scripts) != 1 {
 		t.Fatalf("first fallback: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 	if c.cookies().msToken != "fresh_token" {
@@ -925,21 +1006,20 @@ func TestRepliesRecoverAfterCooldownAndReset(t *testing.T) {
 	}
 
 	rs, err = c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || directCalls != 0 || len(w.scripts) != 2 {
+	if err != nil || len(rs) != 1 || directCalls != 2 || len(w.scripts) != 2 {
 		t.Fatalf("during cooldown: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 
 	holdBack = false
 	now = now.Add(6 * time.Minute)
 	rs, err = c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "直连回复" || directCalls != 1 || len(w.scripts) != 2 {
+	if err != nil || len(rs) != 1 || rs[0].Text != "直连回复" || directCalls != 3 || len(w.scripts) != 2 {
 		t.Fatalf("after cooldown: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
 	}
 
-	// Held back again past the cooldown: the page, which passed, answers (#256).
 	holdBack = true
-	if rs, err := c.Replies("1", "2")(); err != nil || len(rs) != 1 || rs[0].Text != "网页回复" || len(w.scripts) != 3 {
-		t.Fatalf("held back past the cooldown: %+v %v, scripts=%d", rs, err, len(w.scripts))
+	if _, err := c.Replies("1", "2")(); !errors.Is(err, ErrVerify) || len(w.scripts) != 2 {
+		t.Fatalf("used expired page: %v, scripts=%d", err, len(w.scripts))
 	}
 	holdBack = false
 	c.KeepReplyPage()
@@ -955,7 +1035,7 @@ func TestPageGetCaptchaFlagReturnsVerify(t *testing.T) {
 	c := &Client{signer: sign.New(ua)}
 	w := &fakeWeb{replies: []string{`{"http":200,"text":"","verify":true}`}}
 	c.SetWeb(w)
-	if _, err := c.pageGet("/aweme/v1/web/comment/list/reply/", "item_id=1"); !errors.Is(err, ErrVerify) {
+	if _, err := c.pageGet("/aweme/v1/web/comment/list/reply/", "item_id=1", w.Eval); !errors.Is(err, ErrVerify) {
 		t.Fatalf("pageGet with verify flag: got %v, want ErrVerify", err)
 	}
 	if len(w.scripts) != 1 || !strings.Contains(w.scripts[0], "captcha_container") {
@@ -963,69 +1043,44 @@ func TestPageGetCaptchaFlagReturnsVerify(t *testing.T) {
 	}
 }
 
-func TestRepliesEmptyDirectFallsBackToPage(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	directCalls := 0
-	c := &Client{
-		http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
-			directCalls++
-			// Silent empty 200 OK without X-Vc-Bdturing-Parameters.
-			return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
-		})},
-		signer: sign.New(ua),
-	}
-	c.login.Store(&login{cookie: "sessionid=s"})
-	testGuard(t)
-	w := &fakeWeb{
-		// First Eval is RefreshGuard returning null (no material), second Eval is pageGet succeeding.
-		replies: []string{
-			"null",
-			reply(`{"status_code":0,"comments":[{"cid":"r1","text":"页面兜底回复"}],"cursor":1,"has_more":0}`),
-		},
-	}
-	c.SetWeb(w)
-
-	rs, err := c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "页面兜底回复" || directCalls != 1 || len(w.scripts) != 2 {
-		t.Fatalf("fallback on refresh failure: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w.scripts))
-	}
-
-	// Reset cooldown and test when RefreshGuard succeeds with valid guard, second direct call still returns empty.
-	c.ResetReplyPage()
-	guardRaw, err := os.ReadFile(func() string { f, _ := guardFile(); return f }())
-	if err != nil {
-		t.Fatal(err)
-	}
-	w2 := &fakeWeb{
-		replies: []string{
-			string(guardRaw),
-			reply(`{"status_code":0,"comments":[{"cid":"r2","text":"二次空包兜底"}],"cursor":1,"has_more":0}`),
-		},
-	}
-	c.SetWeb(w2)
-	directCalls = 0
-	rs, err = c.Replies("1", "2")()
-	if err != nil || len(rs) != 1 || rs[0].Text != "二次空包兜底" || directCalls != 2 || len(w2.scripts) != 2 {
-		t.Fatalf("fallback after double empty direct: rs=%+v err=%v direct=%d scripts=%d", rs, err, directCalls, len(w2.scripts))
-	}
-}
-
-func TestCommentsFallsBackToPageOnVerifyOrEmpty(t *testing.T) {
-	c := &Client{
-		http: &http.Client{Transport: funcRT(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{StatusCode: 200, Status: "200 OK", Header: http.Header{}, Body: io.NopCloser(strings.NewReader(""))}, nil
-		})},
-		signer: sign.New(ua),
-	}
-	c.login.Store(&login{cookie: "sessionid=s"})
-	w := &fakeWeb{
-		replies: []string{reply(`{"status_code":0,"comments":[{"cid":"c1","text":"页面评论"}],"cursor":1,"has_more":0}`)},
-	}
-	c.SetWeb(w)
-
-	cs, err := c.Comments("v1")()
-	if err != nil || len(cs) != 1 || cs[0].Text != "页面评论" || len(w.scripts) != 1 {
-		t.Fatalf("comments fallback: cs=%+v err=%v scripts=%d", cs, err, len(w.scripts))
+func TestCommentsAndRepliesNativePaging(t *testing.T) {
+	for _, replies := range []bool{false, true} {
+		t.Run(fmt.Sprintf("replies=%t", replies), func(t *testing.T) {
+			var cursors []string
+			c, _ := fakeDouyin(func(r *http.Request) string {
+				if strings.HasSuffix(r.URL.Path, "/reply/") != replies {
+					t.Fatal(r.URL.Path)
+				}
+				cursors = append(cursors, r.URL.Query().Get("cursor"))
+				switch len(cursors) {
+				case 1:
+					return `{"status_code":0,"comments":[{"cid":"1"}],"cursor":20,"has_more":1}`
+				case 2:
+					return ""
+				}
+				return `{"status_code":0,"comments":[{"cid":"2"}],"has_more":0}`
+			})
+			c.configDir = t.TempDir()
+			w := &fakeWeb{replies: []string{"null"}}
+			c.SetWeb(w)
+			next := c.Comments("v")
+			if replies {
+				next = c.Replies("v", "c")
+			}
+			if cs, err := next(); err != nil || len(cs) != 1 || cs[0].ID != "1" {
+				t.Fatalf("first page: %v %v", cs, err)
+			}
+			if _, err := next(); !errors.Is(err, ErrVerify) {
+				t.Fatalf("empty response: %v", err)
+			}
+			c.KeepReplyPage()
+			if cs, err := next(); err != nil || len(cs) != 1 || cs[0].ID != "2" {
+				t.Fatalf("retry: %v %v", cs, err)
+			}
+			if cs, err := next(); err != nil || len(cs) != 0 || !slices.Equal(cursors, []string{"0", "20", "20"}) || len(w.scripts) != 0 || len(w.loads) != 0 {
+				t.Fatalf("end: %v %v, cursors=%v scripts=%d loads=%d", cs, err, cursors, len(w.scripts), len(w.loads))
+			}
+		})
 	}
 }
 
@@ -1070,6 +1125,22 @@ func TestVideosCommentSearchPrompt(t *testing.T) {
 		}
 		if vs := videos(list.List); len(vs) != 1 || vs[0].CommentSearch != tc.want {
 			t.Errorf("%s: got %+v, want %+v", tc.name, vs, tc.want)
+		}
+	}
+}
+
+func TestVideosPublicVisibility(t *testing.T) {
+	for status, want := range map[string]bool{
+		`{"private_status":0}`: true, `{"private_status":1}`: false,
+		`{"private_status":2}`: false, `{"private_status":0,"part_see":1}`: false, `{}`: false,
+	} {
+		var list awemeList
+		raw := fmt.Sprintf(`{"aweme_list":[{"aweme_id":"v","status":%s,"video":{"play_addr":{"url_list":["https://example.org/aweme/v1/play?id=v"]}}}]}`, status)
+		if err := json.Unmarshal([]byte(raw), &list); err != nil {
+			t.Fatal(err)
+		}
+		if vs := videos(list.List); len(vs) != 1 || vs[0].Public != want {
+			t.Errorf("visibility %s, want public=%v", status, want)
 		}
 	}
 }
@@ -1160,6 +1231,37 @@ func TestSelf(t *testing.T) {
 	body = `{"status_code":0,"user":{}}`
 	if _, err := c.Self(); !errors.Is(err, ErrNeedLogin) {
 		t.Fatalf("no account: %v", err)
+	}
+}
+
+func TestCollectedMixes(t *testing.T) {
+	c, _ := fakeDouyin(func(r *http.Request) string {
+		q := r.URL.Query()
+		if r.Method != "GET" || r.URL.Path != "/aweme/v1/web/mix/listcollection/" || q.Get("count") != "20" {
+			t.Fatal("unexpected mix request")
+		}
+		switch q.Get("cursor") {
+		case "0":
+			return `{"cursor":76,"has_more":1,"mix_infos":[{}, {"mix_id":"42","mix_name":"短剧","cover_url":{"url_list":["cover"]},"author":{"nickname":"作者","sec_uid":"sec"},"statis":{"updated_to_episode":7,"total_episode":10}}]}`
+		case "76":
+			return `{"cursor":76,"has_more":true,"mix_infos":[{"mix_id":43,"total_episode":8}]}`
+		default:
+			t.Fatal("wrong cursor")
+			return ""
+		}
+	})
+	next := c.CollectedMixes()
+	first, err := next()
+	want := CollectedMix{Mix: Mix{ID: "42", Name: "短剧", Updated: 7}, Cover: "cover", Author: "作者", AuthorID: "sec", Total: 10}
+	if err != nil || len(first) != 1 || first[0] != want {
+		t.Fatalf("first: %+v %v", first, err)
+	}
+	second, err := next()
+	if err != nil || len(second) != 1 || second[0].ID != "43" || second[0].Total != 8 {
+		t.Fatalf("second: %+v %v", second, err)
+	}
+	if more, err := next(); err != nil || len(more) > 0 {
+		t.Fatalf("end: %+v %v", more, err)
 	}
 }
 

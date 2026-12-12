@@ -13,11 +13,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -38,7 +40,7 @@ internal fun MobileBrowseLayout(vm: AppViewModel, content: @Composable () -> Uni
         vm.showPage(page)
         vm.intent(UiIntent.FocusedContent)
     }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -54,7 +56,7 @@ internal fun MobileBrowseLayout(vm: AppViewModel, content: @Composable () -> Uni
                     Text(vm.modeInfo().label + " ▾", style = MaterialTheme.typography.titleLarge, color = TvColors.text, maxLines = 1)
                 }
             }
-            PillButton("切换平台", { vm.intent(UiIntent.OpenModePicker) })
+            if (vm.page == Page.FEED) PillButton("刷新", vm::refreshCurrentBrowseList)
         }
         if (vm.page == Page.FEED) {
             LazyRow(
@@ -68,13 +70,20 @@ internal fun MobileBrowseLayout(vm: AppViewModel, content: @Composable () -> Uni
                 }
             }
         }
-        Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 8.dp)) { content() }
+        Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
+            CompositionLocalProvider(LocalCompactTouch provides true, content = content)
+        }
         Row(
             Modifier.fillMaxWidth().background(TvColors.surface).padding(horizontal = 4.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
             MobileNavItem("首页", R.drawable.ic_mobile_nav_home, vm.page == Page.FEED, Modifier.weight(1f)) { open(Page.FEED) }
-            MobileNavItem("搜索", R.drawable.ic_mobile_nav_search, vm.page == Page.SEARCH, Modifier.weight(1f)) { open(Page.SEARCH) }
+            MobileNavItem("搜索", R.drawable.ic_mobile_nav_search, vm.page == Page.SEARCH, Modifier.weight(1f)) {
+                if (vm.page != Page.SEARCH) {
+                    if (modeSupportsSearch(vm.mode, vm.modeInfo())) vm.openModeSearch() else vm.openGlobalSearch()
+                    vm.intent(UiIntent.FocusedContent)
+                }
+            }
             MobileNavItem("历史", R.drawable.ic_mobile_nav_history, vm.page == Page.HISTORY, Modifier.weight(1f)) { open(Page.HISTORY) }
             MobileNavItem("伴侣", R.drawable.ic_mobile_nav_companion, vm.page == Page.COMPANION, Modifier.weight(1f)) { open(Page.COMPANION) }
             MobileNavItem("设置", R.drawable.ic_mobile_nav_settings, vm.page == Page.SETTINGS, Modifier.weight(1f)) { open(Page.SETTINGS) }
