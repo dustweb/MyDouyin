@@ -51,15 +51,28 @@ jobs:
                   sections[current].append(line)
 
           required = [
-              "解决什么问题",
-              "用户做什么操作会触发",
-              "入口",
-              "怎么验证的",
+              ("解决什么问题", 4),
+              ("用户做什么操作会触发", 4),
+              ("入口", 4),
+              ("怎么验证的", 4),
           ]
-          for req in required:
+          for req, min_len in required:
               content = "\n".join(sections.get(req, [])).strip()
-              if len(content) < 4:
+              if len(content) < min_len:
                   errors.append(f"PR 描述缺少必填章节或内容为空：`## {req}`（见 .github/pull_request_template.md）")
+
+          mandatory_checks = [
+              ("一个 pr 只做", "一个 PR 只做一个功能或一个修复"),
+              ("调用方", "新代码接进真正的调用方"),
+              ("go test", "本地跑过 go test"),
+          ]
+          # Keep legacy PRs valid; if the template checklist is present,
+          # reject missing entries without requiring a particular external tool.
+          if "自查" in sections:
+              checklist = "\n".join(sections["自查"]).lower()
+              for needle, label in mandatory_checks:
+                  if needle not in checklist:
+                      errors.append(f"`## 自查` 中缺少模板自查项「{label}」。")
 
           entry_text = "\n".join(sections.get("入口", []))
           refs = re.findall(r"`?([A-Za-z0-9_./-]+\.[A-Za-z0-9]+):(\d+)(?:-(\d+))?`?", entry_text)

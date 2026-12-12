@@ -30,7 +30,6 @@
 
 ## 自查
 
-- [ ] 用 pstack 的 poteto-mode 分析和修改（`npx skills add backnotprop/pstack`）
 - [ ] 一个 PR 只做一个功能或一个修复，未夹带无关重构或无关 gofmt 改动
 - [ ] 新代码都接进了真正的调用方，没有为「以后复用」提前写的模块
 - [ ] 本地跑过 `go test ./...` 与跨平台 `go vet`
