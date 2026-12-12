@@ -199,7 +199,7 @@ private fun BrowseLayout(vm: AppViewModel, railFocus: FocusRequester, contentFoc
     if (!LocalIsTv.current) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             if (maxWidth < CompactTouchWidth) {
-                MobileBrowseLayout(vm) { ContentPane(vm) }
+                CompactTouchChrome(vm, railFocus, contentFocus) { ContentPane(vm) }
             } else {
                 Row(Modifier.fillMaxSize().safeDrawingPadding()) {
                     Rail(vm, railFocus, contentFocus)
