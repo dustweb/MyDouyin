@@ -169,6 +169,19 @@ jobs:
           path: dist/
           if-no-files-found: error
           retention-days: 30
+      - name: Log exact short-video UI test assertion
+        if: always()
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import xml.etree.ElementTree as ET
+          for p in Path("tv/android/app/build/test-results/testDebugUnitTest").glob("*TouchShortVideoScaleUiTest.xml"):
+              root = ET.parse(p).getroot()
+              print("Candidate scale tests:", {key: root.get(key) for key in ("tests", "failures", "skipped")})
+              for case in root.findall(".//testcase"):
+                  for failure in case.findall("failure"):
+                      print(case.get("name"), failure.get("message"))
+          PY
       - name: Remove temporary signing material
         if: always()
         shell: bash
