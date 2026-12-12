@@ -65,7 +65,10 @@ internal fun CompactTouchChrome(
             focus.clearFocus()
             drawerOpen = true
         }
-        CompositionLocalProvider(LocalCompactTouch provides true, content = content)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            CompositionLocalProvider(LocalCompactTouch provides true, content = content)
+        }
+        MobileQuickNavigation(vm)
     }
     if (drawerOpen) RailDrawer(vm, railFocus, contentFocus) { drawerOpen = false }
 }
@@ -92,11 +95,6 @@ private fun CompactTouchTopBar(vm: AppViewModel, openDrawer: () -> Unit) {
         }
         if (page == Page.FEED) {
             TopBarAction("刷新", vm::refreshCurrentBrowseList) { Text("↻", fontSize = 26.sp, color = TvColors.text) }
-            TopBarAction("搜索", {
-                if (modeSupportsSearch(vm.mode, info)) vm.openModeSearch() else vm.openGlobalSearch()
-            }) {
-                Image(TvIcons.Search, null, Modifier.size(24.dp), colorFilter = ColorFilter.tint(TvColors.text))
-            }
         } else {
             val title = when (page) {
                 Page.SEARCH -> "搜索"

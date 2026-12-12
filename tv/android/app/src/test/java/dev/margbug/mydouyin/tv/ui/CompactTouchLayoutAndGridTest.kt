@@ -149,6 +149,7 @@ class CompactTouchLayoutAndGridTest {
     @Test fun phoneUsesFullWidthAndCanSwitchRefreshAndNavigate() {
         openBrowse()
         compose.onNodeWithContentDescription("设置").assertDoesNotExist()
+        compose.onNodeWithText("伴侣").assertIsDisplayed()
         val first = compose.onNodeWithText(videos[0].title).getUnclippedBoundsInRoot()
         val second = compose.onNodeWithText(videos[1].title).getUnclippedBoundsInRoot()
         val third = compose.onNodeWithText(videos[2].title).getUnclippedBoundsInRoot()
