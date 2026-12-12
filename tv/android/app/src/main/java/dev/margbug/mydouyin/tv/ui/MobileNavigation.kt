@@ -1,5 +1,6 @@
 package dev.margbug.mydouyin.tv.ui
 
+import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -16,22 +17,16 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Computer
-import androidx.compose.material.icons.outlined.History
-import androidx.compose.material.icons.outlined.Movie
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.dp
 import androidx.tv.material3.MaterialTheme
 import androidx.tv.material3.Text
+import dev.margbug.mydouyin.tv.R
 import dev.margbug.mydouyin.tv.remote.UiIntent
 import dev.margbug.mydouyin.tv.ui.theme.LocalAccent
 import dev.margbug.mydouyin.tv.ui.theme.TvColors
@@ -78,22 +73,22 @@ internal fun MobileBrowseLayout(vm: AppViewModel, content: @Composable () -> Uni
             Modifier.fillMaxWidth().background(TvColors.surface).padding(horizontal = 4.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceEvenly,
         ) {
-            MobileNavItem("首页", Icons.Outlined.Movie, vm.page == Page.FEED, Modifier.weight(1f)) { open(Page.FEED) }
-            MobileNavItem("搜索", Icons.Outlined.Search, vm.page == Page.SEARCH, Modifier.weight(1f)) { open(Page.SEARCH) }
-            MobileNavItem("历史", Icons.Outlined.History, vm.page == Page.HISTORY, Modifier.weight(1f)) { open(Page.HISTORY) }
-            MobileNavItem("伴侣", Icons.Outlined.Computer, vm.page == Page.COMPANION, Modifier.weight(1f)) { open(Page.COMPANION) }
-            MobileNavItem("设置", Icons.Outlined.Settings, vm.page == Page.SETTINGS, Modifier.weight(1f)) { open(Page.SETTINGS) }
+            MobileNavItem("首页", R.drawable.ic_mobile_nav_home, vm.page == Page.FEED, Modifier.weight(1f)) { open(Page.FEED) }
+            MobileNavItem("搜索", R.drawable.ic_mobile_nav_search, vm.page == Page.SEARCH, Modifier.weight(1f)) { open(Page.SEARCH) }
+            MobileNavItem("历史", R.drawable.ic_mobile_nav_history, vm.page == Page.HISTORY, Modifier.weight(1f)) { open(Page.HISTORY) }
+            MobileNavItem("伴侣", R.drawable.ic_mobile_nav_companion, vm.page == Page.COMPANION, Modifier.weight(1f)) { open(Page.COMPANION) }
+            MobileNavItem("设置", R.drawable.ic_mobile_nav_settings, vm.page == Page.SETTINGS, Modifier.weight(1f)) { open(Page.SETTINGS) }
         }
     }
 }
 
 @Composable
-private fun MobileNavItem(label: String, icon: ImageVector, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
+private fun MobileNavItem(label: String, @DrawableRes iconRes: Int, selected: Boolean, modifier: Modifier, onClick: () -> Unit) {
     val color = if (selected) LocalAccent.current else TvColors.textDim
     TvSurface(onClick = onClick, modifier = modifier.height(56.dp), shape = RoundedCornerShape(12.dp),
         container = if (selected) color.copy(alpha = 0.12f) else Color.Transparent) {
         Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center) {
-            Image(icon, null, modifier = Modifier.size(22.dp), colorFilter = ColorFilter.tint(color))
+            Image(painterResource(iconRes), null, modifier = Modifier.size(22.dp), colorFilter = ColorFilter.tint(color))
             Text(label, color = color, style = MaterialTheme.typography.labelSmall)
         }
     }
