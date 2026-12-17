@@ -331,7 +331,10 @@ class CompactTouchLayoutAndGridTest {
         awaitResponse { vm.feeds["bili/hot"]?.load is Load.Ready }
         compose.onNodeWithText("热门第1次").assertIsDisplayed()
         compose.onNodeWithContentDescription("刷新").performClick()
-        awaitResponse { popularRequests.get() == 2 && vm.feeds["bili/hot"]?.load is Load.Ready }
+        awaitResponse {
+            popularRequests.get() == 2 && vm.feeds["bili/hot"]?.load is Load.Ready &&
+                compose.onAllNodes(hasText("热门第2次")).fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithText("热门第2次").assertIsDisplayed()
         compose.onNodeWithText("设置").performClick()
         assertEquals(Page.SETTINGS, vm.page)

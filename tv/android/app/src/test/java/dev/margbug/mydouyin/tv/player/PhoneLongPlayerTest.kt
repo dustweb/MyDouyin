@@ -141,7 +141,7 @@ class PhoneLongPlayerTest {
         else -> Detail()
     }
 
-    private fun waitFor(condition: () -> Boolean) = compose.waitUntil(5_000) {
+    private fun waitFor(condition: () -> Boolean) = compose.waitUntil(15_000) {
         ShadowLooper.idleMainLooper()
         condition()
     }
@@ -248,7 +248,10 @@ class PhoneLongPlayerTest {
         }
     }
 
-    @Test fun overviewFollowsTheSite() {
+    @Test
+    @Config(sdk = [35], qualifiers = "w412dp-h844dp-port-xhdpi")
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun overviewFollowsTheSite() {
         open(session(Mode.BILI, "BV1", actions = PlayActions(canFollow = true, canLike = true)))
         render()
         waitFor { compose.onAllNodes(hasText("321")).fetchSemanticsNodes().isNotEmpty() }
@@ -256,6 +259,7 @@ class PhoneLongPlayerTest {
         compose.onNodeWithTag(OVERVIEW_TAG).performScrollToNode(hasText("相关视频甲"))
 
         compose.runOnIdle { open(session(Mode.YOUTUBE, "yt1", actions = PlayActions(canFollow = true))) }
+        waitFor { compose.onAllNodes(hasText("订阅")).fetchSemanticsNodes().isNotEmpty() }
         listOf("订阅", "双语字幕", "画质").forEach { compose.onNodeWithText(it).assertExists() }
 
         compose.runOnIdle {

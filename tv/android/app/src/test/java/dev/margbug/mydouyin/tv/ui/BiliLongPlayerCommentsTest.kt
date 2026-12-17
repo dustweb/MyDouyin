@@ -26,6 +26,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
@@ -531,14 +532,18 @@ class BiliLongPlayerCommentsTest {
 
         // The phone long player's 评论 tab pages comments in place under the video.
         composeRule.onNode(hasText("评论 12") and hasClickAction()).performClick()
-        waitForCondition { "next-BV1xx411c7mD-2" in commentRequests.map { it.second } }
+        waitForCondition { composeRule.onAllNodes(hasText("热评内容-BV1xx411c7mD-1", substring = true)).fetchSemanticsNodes().isNotEmpty() }
         pumpFrames()
 
         assertEquals(LongPhase.Playing, (vm.remote as? RemoteState.LongPlayer)?.phase)
         composeRule.onNodeWithText("热评内容-BV1xx411c7mD-1", substring = true).assertExists()
         val verticalList = SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange)
-        composeRule.onNode(hasScrollToIndexAction() and verticalList and hasAnyDescendant(hasText("热评内容-BV1xx411c7mD-1", substring = true)))
-            .performScrollToNode(hasText("第二页评论-BV1xx411c7mD", substring = true))
+        val comments = composeRule.onNode(hasScrollToIndexAction() and verticalList and hasAnyDescendant(hasText("热评内容-BV1xx411c7mD-1", substring = true)))
+        comments.performScrollToNode(hasText("热评内容-BV1xx411c7mD-2", substring = true))
+        val secondPage = hasText("第二页评论-BV1xx411c7mD", substring = true)
+        waitForCondition { composeRule.onAllNodes(secondPage).fetchSemanticsNodes().isNotEmpty() }
+        assertTrue("next-BV1xx411c7mD-2" in commentRequests.map { it.second })
+        composeRule.onNode(secondPage).performScrollTo()
         composeRule.onNodeWithText("第二页评论-BV1xx411c7mD", substring = true).assertIsDisplayed()
         composeRule.onNodeWithText("重复评论应去重", substring = true).assertDoesNotExist()
     }

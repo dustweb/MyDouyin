@@ -2754,19 +2754,20 @@ class AppViewModel internal constructor(
         stopReaderAudio()
         resolveJob?.cancel()
         resolveJob = viewModelScope.launch {
-            if (request.source == Mode.HONGGUO) playback.hongguoReport?.join()
+            // Claim the next card before suspending. After the swipe the queue already
+            // points at it, so an unclaimed flight would be discarded as stale.
             val key = prefetchKey(request)
             var pending = prefetched.remove(key)
             try {
                 if (pending == null) {
-                    // Removing a flight transfers its sole close/open responsibility to this job.
-                    val flight = prefetchInFlight.remove(key)
-                    if (flight != null) {
+                    prefetchInFlight.remove(key)?.let { flight ->
                         pending = withContext(NonCancellable) { flight.await() }
-                    } else {
-                        // Capture the result before dispatching back to a possibly cancelled UI job.
-                        withContext(Dispatchers.IO) { pending = c.play(request) }
                     }
+                }
+                if (request.source == Mode.HONGGUO) playback.hongguoReport?.join()
+                ensureActive()
+                if (pending == null) {
+                    withContext(Dispatchers.IO) { pending = c.play(request) }
                 }
                 ensureActive()
             } catch (e: CancellationException) {

@@ -151,3 +151,11 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("org.robolectric:robolectric:4.14.1")
 }
+
+tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
+    if (System.getenv("GITHUB_ACTIONS") == "true") {
+        maxParallelForks = 2
+        maxHeapSize = "1536m"
+        testLogging.exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}

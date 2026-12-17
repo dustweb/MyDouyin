@@ -80,7 +80,11 @@ class PhoneSearchAiTest {
     @Test
     fun allScopeShowsEachPlatformsTopFiveAndSeeAllNarrowsToIt() {
         val vm = openSearch()
-        core.await { compose.onAllNodes(hasText("抖音热搜")).fetchSemanticsNodes().isNotEmpty() }
+        core.await {
+            listOf("抖音热搜", "抖热5", "B热2").all { label ->
+                compose.onAllNodes(hasText(label)).fetchSemanticsNodes().isNotEmpty()
+            }
+        }
         compose.onNodeWithText("抖音热搜").assertIsDisplayed()
         compose.onNodeWithText("抖热5").assertExists()
         compose.onNodeWithText("抖热6").assertDoesNotExist()

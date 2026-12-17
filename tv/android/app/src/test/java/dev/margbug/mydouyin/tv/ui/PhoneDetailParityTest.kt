@@ -254,7 +254,9 @@ class PhoneDetailParityTest {
 
         // Top nav comment button: the comments open for the season on screen.
         compose.onNodeWithContentDescription("剧评").performClick()
-        awaitCondition { "rr2" in commentIds }
+        awaitCondition {
+            "rr2" in commentIds && compose.onAllNodes(hasText("龙妈太好看了")).fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithText("龙妈太好看了").assertIsDisplayed()
     }
 
@@ -264,7 +266,9 @@ class PhoneDetailParityTest {
         detailList().performScrollToNode(hasText("查看全部剧评"))
         compose.onNodeWithText("1234 条").assertIsDisplayed()
         compose.onNodeWithText("查看全部剧评").performClick()
-        awaitCondition { "rr1" in commentIds }
+        awaitCondition {
+            "rr1" in commentIds && compose.onAllNodes(hasText("龙妈太好看了")).fetchSemanticsNodes().isNotEmpty()
+        }
         compose.onNodeWithText("龙妈太好看了").assertIsDisplayed()
         compose.runOnIdle { compose.activity.onBackPressedDispatcher.onBackPressed() }
         compose.waitForIdle()

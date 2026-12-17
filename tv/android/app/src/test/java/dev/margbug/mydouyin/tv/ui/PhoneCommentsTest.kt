@@ -166,7 +166,7 @@ class PhoneCommentsTest {
 
         compose.onNodeWithContentDescription("评论输入框").performTextInput("新评论")
         compose.onNode(hasText("发送") and hasClickAction()).performClick()
-        waitFor { posts.isNotEmpty() && compose.onAllNodes(hasText("新评论")).fetchSemanticsNodes().isNotEmpty() }
+        waitFor { posts.isNotEmpty() && messages.contains("评论已发布") && compose.onAllNodes(hasText("新评论")).fetchSemanticsNodes().isNotEmpty() }
         assertTrue(posts.single(), posts.single().contains("\"text\":\"新评论\""))
         assertTrue(messages.contains("评论已发布"))
     }
