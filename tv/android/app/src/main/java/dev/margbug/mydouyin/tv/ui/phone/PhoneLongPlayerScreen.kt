@@ -382,21 +382,25 @@ fun PhoneLongPlayerScreen(vm: AppViewModel, state: RemoteState.LongPlayer) {
 
     // The detail carries what the play session does not: description, tags, related, the author's profile.
     val card = vm.currentPlayerCard()
-    var detail by remember(session?.source, session?.id) { mutableStateOf<Detail?>(null) }
-    LaunchedEffect(session?.source, session?.id) {
-        val c = vm.client ?: return@LaunchedEffect
-        if (session == null || session.isLive) return@LaunchedEffect
-        val target = card?.takeIf { it.source == session.source && it.id == session.id } ?: return@LaunchedEffect
-        detail = try {
-            withContext(Dispatchers.IO) { c.detail(target) }
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            null
-        }
+    val core = vm.client
+    val target = card?.takeIf { session != null && !session.isLive &&
+        it.source == session.source && it.id == session.id }
+    // Read the result in this composition, not inside a remembered nested layout.
+    // A new session must never reuse a previous video's metadata or list position.
+    val detail = androidx.compose.runtime.key(core, target?.source, target?.id) {
+        produceState<Detail?>(initialValue = null) {
+            if (core == null || target == null) return@produceState
+            try {
+                // CoreClient already moves network I/O off the main thread.
+                value = core.detail(target)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("PhoneLongPlayer", "Detail request failed: " + e.javaClass.simpleName)
+            }
+        }.value
     }
 
-    val core = vm.client
     val commentTarget = session?.takeIf(::phoneLongCommentsEnabled)?.let { commentTargetFor(it) }
     val comments = remember(commentTarget, core) {
         if (commentTarget != null && core != null) CommentsController(core, scope, commentTarget, onMessage = { vm.showToast(it) }) else null
@@ -1194,7 +1198,9 @@ private fun LowerPanel(
         HorizontalPager(pager, Modifier.weight(1f).fillMaxWidth(), key = { tabs[it] }) { page ->
             when (tabs[page]) {
                 LongPanelTab.OVERVIEW -> if (session != null) {
-                    PhoneLongOverviewTab(vm, session, detail, card, host, { position.value }, Modifier.fillMaxSize().padding(top = 12.dp))
+                    androidx.compose.runtime.key(session.source, session.id) {
+                        PhoneLongOverviewTab(vm, session, detail, card, host, { position.value }, Modifier.fillMaxSize().padding(top = 12.dp))
+                    }
                 } else {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         PhoneText("正在加载…", style = PhoneTypography.caption, color = tokens.textTertiary)

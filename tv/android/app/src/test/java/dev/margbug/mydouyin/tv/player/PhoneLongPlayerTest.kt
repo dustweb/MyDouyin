@@ -257,6 +257,13 @@ class PhoneLongPlayerTest {
         }
     }
 
+    @Test fun detailResponseReachesThePlayerModel() {
+        val card = dev.margbug.mydouyin.tv.core.MediaCard(Mode.BILI, "BV1")
+        val result = kotlinx.coroutines.runBlocking { checkNotNull(vm.client).detail(card) }
+        assertEquals("321", result.card?.extra?.get("coinCount").toString())
+        assertEquals("相关视频甲", result.related.single().title)
+    }
+
     @Test
     @Config(sdk = [35], qualifiers = "w412dp-h844dp-port-xhdpi")
     @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
