@@ -38,6 +38,7 @@ import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
 import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Rule
@@ -60,6 +61,7 @@ class UpdatePaneRobolectricTest {
     private val updatePayload = AtomicReference<TvUpdate>()
     private val downloadPayload = AtomicReference(TvDownload())
     private val holdUpdateLatch = AtomicReference<CountDownLatch?>(null)
+    private val requestedDownloadAssets = java.util.concurrent.CopyOnWriteArrayList<String>()
     private val createdVms = mutableListOf<AppViewModel>()
 
     private val notes031 = """
@@ -85,6 +87,7 @@ class UpdatePaneRobolectricTest {
 
     @Before
     fun setUp() {
+        requestedDownloadAssets.clear()
         server = MockWebServer()
         updatePayload.set(
             TvUpdate(
@@ -103,8 +106,16 @@ class UpdatePaneRobolectricTest {
                         MockResponse().setResponseCode(200)
                             .setBody(CoreJson.encodeToString(TvUpdate.serializer(), updatePayload.get()))
                     }
-                    "/api/v1/update/download" -> MockResponse().setResponseCode(200)
-                        .setBody(CoreJson.encodeToString(TvDownload.serializer(), downloadPayload.get()))
+                    "/api/v1/update/download" -> {
+                        if (request.method == "POST") {
+                            val body = request.body.readUtf8()
+                            Regex(""""asset"\s*:\s*"([^"]+)"""").find(body)?.groupValues?.get(1)?.let {
+                                requestedDownloadAssets.add(it)
+                            }
+                        }
+                        MockResponse().setResponseCode(200)
+                            .setBody(CoreJson.encodeToString(TvDownload.serializer(), downloadPayload.get()))
+                    }
                     "/api/v1/auth/status" -> MockResponse().setResponseCode(200).setBody("""{"modes":{}}""")
                     else -> MockResponse().setResponseCode(200).setBody("{}")
                 }
@@ -145,6 +156,20 @@ class UpdatePaneRobolectricTest {
         setCore.isAccessible = true
         setCore.invoke(vm, CoreUi.Ready)
         return vm
+    }
+
+    @Test
+    fun installedArmSplitDrivesVersionAndUpdateRequest() {
+        val vm = createReadyVm()
+        val app = RuntimeEnvironment.getApplication()
+        app.applicationInfo.nativeLibraryDir = "/data/app/pkg/lib/arm"
+        assertTrue(appVersionLine(app).endsWith(" · armeabi-v7a"))
+        composeRule.runOnIdle { vm.checkUpdate() }
+        composeRule.waitUntil(5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.update is UpdateUi.Found
+        }
+        assertEquals("armeabi-v7a", server.takeRequest(1, TimeUnit.SECONDS)?.requestUrl?.queryParameter("abis"))
     }
 
     @Test
@@ -301,5 +326,79 @@ class UpdatePaneRobolectricTest {
         }
         // Dummy bytes fail archive parsing inside ApkInstall.start, proving installUpdate bypassed the false permission block.
         assertTrue("expected ApkInstall.start to run, got ${vm.update}", vm.update is UpdateUi.Failed)
+    }
+
+    @Test
+    @Config(sdk = [26])
+    fun downloadUpdateReChecksAndJumpsDirectlyToLatestVersion() {
+        updatePayload.set(
+            TvUpdate(
+                current = "0.3.10",
+                latest = "0.3.11",
+                newer = true,
+                notes = "- 0.3.11",
+                asset = "mydouyin-tv-0.3.11-armeabi-v7a.apk",
+            ),
+        )
+        downloadPayload.set(TvDownload("downloading", "mydouyin-tv-0.3.12-armeabi-v7a.apk", 1024L, 4096L))
+        val vm = createReadyVm()
+        composeRule.setContent {
+            CompositionLocalProvider(LocalIsTv provides false) {
+                Box(Modifier.size(960.dp, 540.dp)) {
+                    AppRoot(vm)
+                }
+            }
+        }
+        composeRule.runOnIdle { vm.showPage(Page.SETTINGS) }
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            ShadowLooper.idleMainLooper()
+            (vm.update as? UpdateUi.Found)?.update?.latest == "0.3.11"
+        }
+
+        // Server advances to 0.3.12 while UI still displays 0.3.11.
+        updatePayload.set(
+            TvUpdate(
+                current = "0.3.10",
+                latest = "0.3.12",
+                newer = true,
+                notes = "- 0.3.12",
+                asset = "mydouyin-tv-0.3.12-armeabi-v7a.apk",
+            ),
+        )
+        composeRule.waitForIdle()
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast()
+            .performScrollToNode(hasText("新版本 0.3.11（当前 0.3.10）"))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("下载并安装").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            ShadowLooper.idleMainLooper()
+            (vm.update as? UpdateUi.Downloading)?.let { it.update.latest == "0.3.12" && it.done == 1024L } == true
+        }
+        assertTrue("expected direct download of 0.3.12, got $requestedDownloadAssets", requestedDownloadAssets == listOf("mydouyin-tv-0.3.12-armeabi-v7a.apk"))
+
+        // Clicking "检查更新" while a version is already found should re-check instead of being ignored.
+        composeRule.runOnIdle { vm.cancelUpdate() }
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            ShadowLooper.idleMainLooper()
+            vm.update is UpdateUi.Found
+        }
+        updatePayload.set(
+            TvUpdate(
+                current = "0.3.10",
+                latest = "0.3.13",
+                newer = true,
+                notes = "- 0.3.13",
+                asset = "mydouyin-tv-0.3.13-armeabi-v7a.apk",
+            ),
+        )
+        composeRule.waitForIdle()
+        composeRule.onAllNodes(hasScrollToNodeAction()).onLast()
+            .performScrollToNode(hasText("检查更新"))
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("检查更新").performScrollTo().performClick()
+        composeRule.waitUntil(timeoutMillis = 5_000) {
+            ShadowLooper.idleMainLooper()
+            (vm.update as? UpdateUi.Found)?.update?.latest == "0.3.13"
+        }
     }
 }

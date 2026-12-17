@@ -8,6 +8,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"douyin/internal/bili"
@@ -113,12 +115,21 @@ type stubLiveBackend struct {
 	statuses      map[string]livepkg.RoomStatus
 	plans         map[string]livepkg.StreamPlan
 	resolveCalls  map[string]int
+	lastRequest   livepkg.StreamRequest
 	dmFeeds       map[string][]livepkg.DanmakuMsg
 	dmActive      map[string]int
-	canSendBili   bool
+	canSend       map[livepkg.Platform]bool
+	sendErr       error // what the platform answers a send with
 	sentDanmaku   []string
 	searchResults []livepkg.SearchRoom
 	searchErr     error
+	follows       []livepkg.AccountFollows
+}
+
+func (s *stubLiveBackend) AccountFollows(context.Context) []livepkg.AccountFollows {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.follows)
 }
 
 func newStubLiveBackend() *stubLiveBackend {
@@ -128,6 +139,7 @@ func newStubLiveBackend() *stubLiveBackend {
 		resolveCalls: map[string]int{},
 		dmFeeds:      map[string][]livepkg.DanmakuMsg{},
 		dmActive:     map[string]int{},
+		canSend:      map[livepkg.Platform]bool{},
 	}
 }
 
@@ -177,6 +189,7 @@ func (s *stubLiveBackend) ResolveStream(_ context.Context, req livepkg.StreamReq
 	defer s.mu.Unlock()
 	k := s.key(req.Platform, req.RoomID)
 	s.resolveCalls[k]++
+	s.lastRequest = req
 	seq := s.resolveCalls[k]
 	if plan, ok := s.plans[k]; ok {
 		return plan, nil
@@ -253,17 +266,26 @@ func (s *stubLiveBackend) resolveCount(p livepkg.Platform, roomID string) int {
 func (s *stubLiveBackend) CanSendDanmaku(platform livepkg.Platform) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return platform == livepkg.PlatformBili && s.canSendBili
+	return s.canSend[platform]
 }
 
-func (s *stubLiveBackend) SendDanmaku(_ context.Context, platform livepkg.Platform, roomID, text string) error {
+// SendDanmaku answers as livehub does: Douyin's receipt names the sender and
+// carries the ID its room push repeats.
+func (s *stubLiveBackend) SendDanmaku(_ context.Context, platform livepkg.Platform, roomID, text string) (livepkg.DanmakuMsg, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if platform != livepkg.PlatformBili || !s.canSendBili {
-		return errors.New("not logged in")
+	if !s.canSend[platform] {
+		return livepkg.DanmakuMsg{}, errors.New("not logged in")
+	}
+	if s.sendErr != nil {
+		return livepkg.DanmakuMsg{}, s.sendErr
 	}
 	s.sentDanmaku = append(s.sentDanmaku, roomID+":"+text)
-	return nil
+	msg := livepkg.DanmakuMsg{Platform: platform, Text: text}
+	if platform == livepkg.PlatformDouyin {
+		msg.ID, msg.User = fmt.Sprintf("70%d", len(s.sentDanmaku)), "我的抖音"
+	}
+	return msg, nil
 }
 
 type myLiveTestEnv struct {
@@ -377,8 +399,8 @@ func TestMyLiveEightModeSettingsMigrationAndShortcut(t *testing.T) {
 	}`
 	a := settingsApp(t, legacyJSON)
 	ordered := a.modes.ordered()
-	if len(ordered) != modeCount || ordered[0] != modeBili || ordered[8] != modeLive || ordered[9] != modeXimalaya {
-		t.Fatalf("8-mode migration ordered = %v, want %d modes with modeLive at 8 and modeXimalaya at 9", ordered, modeCount)
+	if ordered[0] != modeBili || ordered[8] != modeLive || ordered[9] != modeXimalaya {
+		t.Fatalf("8-mode migration ordered = %v, want modeLive at 8 and modeXimalaya at 9", ordered)
 	}
 	shown := a.modes.shown()
 	if !slices.Contains(shown, modeLive) || slices.Contains(shown, modeTikTok) {
@@ -516,25 +538,161 @@ func TestLiveHubDanmakuIgnoresVideoClear(t *testing.T) {
 	env := newMyLiveTestEnv(t)
 	a := env.a
 	a.now = nil
-	a.clear = true
+	a.clear, a.dmOff = true, true
 	a.switchMode(modeLive)
 	env.settle()
 	cell := a.ml.cells[0]
 	cell.platform, cell.roomID, cell.state = livepkg.PlatformBili, "6", livepkg.StateLive
-	a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{Text: "直播弹幕", Color: 0xff00ff, Mode: 5})
+	a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{Text: "直播弹幕", Color: 0xff00ff, Mode: dmModeScroll})
 	env.tt.Advance(time.Second)
-	for _, on := range []bool{true, false} {
-		cell.danmakuOn = on
-		env.tt.Frame()
-		img := env.tt.Image()
+	countMagenta := func(img *image.RGBA) int {
 		pixels := 0
 		for i := 0; i < len(img.Pix); i += 4 {
 			if img.Pix[i] > 180 && img.Pix[i+1] < 90 && img.Pix[i+2] > 180 {
 				pixels++
 			}
 		}
-		if !a.clear || (pixels > 20) != on {
-			t.Fatalf("clear=%v danmaku=%v magenta pixels=%d", a.clear, on, pixels)
+		return pixels
+	}
+	for _, on := range []bool{true, false} {
+		if !on {
+			env.tt.Key(0, ui.KeyB)
+		}
+		env.tt.Frame()
+		pixels := countMagenta(env.tt.Image())
+		if !a.clear || !a.dmOff || (pixels > 20) != on {
+			t.Fatalf("clear=%v dmOff=%v danmaku=%v stage=%d", a.clear, a.dmOff, on, pixels)
+		}
+	}
+
+	env.tt.Key(0, ui.KeyB)
+	a.liveTogglePip(0)
+	pt := newPipTester(a, 480, 270)
+	a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{Text: "小窗弹幕", Color: 0xff00ff, Mode: dmModeScroll})
+	pt.Advance(time.Second)
+	for _, on := range []bool{true, false} {
+		if !on {
+			a.liveToggleCellDanmaku(0)
+		}
+		pt.Frame()
+		pipPixels := countMagenta(pt.Image())
+		if !a.clear || !a.dmOff || (pipPixels > 20) != on {
+			t.Fatalf("clear=%v dmOff=%v danmaku=%v pip=%d", a.clear, a.dmOff, on, pipPixels)
+		}
+	}
+}
+
+func TestMyLiveDanmakuSwitchesKeepChat(t *testing.T) {
+	for _, toggle := range []string{"本窗弹幕", "全部弹幕"} {
+		t.Run(toggle, func(t *testing.T) {
+			env := newMyLiveTestEnv(t)
+			a, tt := env.a, env.tt
+			env.backend.dmFeeds["douyu:550"] = []livepkg.DanmakuMsg{{Text: "开场"}}
+			a.switchMode(modeLive)
+			a.liveOpenRoomInSlot(0, livepkg.PlatformDouyu, "550", "", "", "", "")
+			a.liveChatFor(0)
+			env.settle()
+			cell := a.ml.cells[0]
+			sp, ok := a.liveSidePlayback()
+			if !ok || sp.dmFly == nil || !tt.HasText("开场") {
+				t.Fatal("missing initial feed or side playback")
+			}
+			switchDM := func() {
+				t.Helper()
+				if toggle == "本窗弹幕" {
+					tt.Key(0, ui.KeyB)
+				} else if err := tt.Click(toggle); err != nil {
+					t.Fatal(err)
+				}
+				env.settle()
+			}
+			switchDM()
+			if !tt.HasText("弹幕已连接") || env.backend.activeDanmakuCount(cell.platform, cell.roomID) != 1 {
+				t.Fatalf("chat disconnected with overlay off, status=%q", cell.wsStatusTxt)
+			}
+			a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{User: "水友", Text: "精彩团战"})
+			a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{User: "舰长", Text: "[SC] 加油", SuperChat: true})
+			env.advance(time.Second)
+			for _, text := range []string{"精彩团战", "[SC]", "加油"} {
+				if !tt.HasText(text) {
+					t.Fatalf("chat missing %q in %q", text, tt.Texts())
+				}
+			}
+			if flying, _ := sp.dmFly(640, 360, 0, dmPointer{}); len(flying) != 0 || len(cell.bullets) != 0 {
+				t.Fatalf("overlay off, flying=%v queued=%v", flying, cell.bullets)
+			}
+			switchDM()
+			a.liveHandleCellDanmaku(0, livepkg.DanmakuMsg{Text: "新消息"})
+			env.advance(time.Second)
+			flying, _ := sp.dmFly(640, 360, 0, dmPointer{})
+			if len(flying) != 1 || flying[0].bullet.Text != "新消息" || len(cell.messages) != 4 {
+				t.Fatalf("after reopening, flying=%v chat=%v", flying, cell.messages)
+			}
+		})
+	}
+}
+
+func TestMyLiveSuperChatOverlay(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	a := env.a
+	a.now = nil
+	a.switchMode(modeLive)
+	a.liveOpenRoomInSlot(0, livepkg.PlatformBili, "6", "", "", "", "")
+	a.liveChatFor(0)
+	env.settle()
+	cell := a.ml.cells[0]
+	for i, tc := range []struct {
+		msg   livepkg.DanmakuMsg
+		want  string
+		color uint32
+	}{
+		{livepkg.DanmakuMsg{SuperChat: true, User: "舰长", Price: 50, Text: "[SC ¥50] 干杯", Color: 0xffffff}, "[SC ¥50] 舰长：干杯", 0xffd43b},
+		{livepkg.DanmakuMsg{SuperChat: true, User: "水友", Text: "[SC] 漂亮", Color: 0xfbbf24}, "[SC] 水友：漂亮", 0xfbbf24},
+		{livepkg.DanmakuMsg{SuperChat: true, Text: "精彩"}, "[SC] 精彩", 0xffd43b},
+	} {
+		a.liveHandleCellDanmaku(0, tc.msg)
+		if len(cell.bullets) != i+1 || cell.bullets[i].Text != tc.want || cell.bullets[i].Color != tc.color {
+			t.Fatalf("want %q in #%06x, got %+v", tc.want, tc.color, cell.bullets)
+		}
+	}
+	env.tt.Advance(2500 * time.Millisecond)
+	env.settle()
+	if !env.tt.HasText("SC ¥50") || !env.tt.HasText("干杯") {
+		t.Fatalf("SC card missing amount or body in %q", env.tt.Texts())
+	}
+	shot(t, env.tt, "live-sc.png")
+}
+
+func TestMyLiveTopDanmakuSettings(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	env.tt.SetSize(minWinW, minWinH)
+	env.a.switchMode(modeLive)
+	env.a.liveSetLayout(liveLayout1x2)
+	env.a.ml.setSplitRatios(0.6, 0.5)
+	env.a.ml.soloSlot = 1
+	env.settle()
+	defer setUILang(langChinese)
+	for _, lang := range []string{langEnglish, langChinese} {
+		setUILang(lang)
+		env.settle()
+		shot(t, env.tt, "live-narrow-"+lang+".png")
+		pop, ok := env.tt.Find(tl("弹出副窗"))
+		sidebar, found := env.tt.Find(tl("收起订阅栏"))
+		if !ok || !found || pop.X+pop.W > sidebar.X {
+			t.Fatalf("%s toolbar overlap: popout=%v sidebar=%v", lang, pop, sidebar)
+		}
+		if err := env.tt.Click(tl("全部弹幕")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := env.tt.Click("弹幕设置"); err != nil {
+		t.Fatal(err)
+	}
+	env.advance(300 * time.Millisecond)
+	shot(t, env.tt, "live-settings.png")
+	for _, label := range []string{"弹幕字号", "弹幕不透明度", "弹幕显示区域", "弹幕速度"} {
+		if r, ok := env.tt.Find(label); !ok || r.Y < 0 || r.Y+r.H > minWinH {
+			t.Fatalf("missing or clipped %q at %v", label, r)
 		}
 	}
 }
@@ -625,7 +783,7 @@ func TestLiveHubCloseWhileNextRoomConnects(t *testing.T) {
 
 func TestMyLiveQuadGridSoloAudioFocusMaximizeAndChat(t *testing.T) {
 	env := newMyLiveTestEnv(t)
-	env.backend.canSendBili = true
+	env.backend.canSend[livepkg.PlatformBili] = true
 	env.backend.dmFeeds["bilibili:6"] = []livepkg.DanmakuMsg{
 		{Platform: livepkg.PlatformBili, User: "观众A", Text: "高能预警", Color: 0x00ff88, Mode: 1},
 		{Platform: livepkg.PlatformBili, User: "观众B", Text: "高能预警", Color: 0xffb020, Mode: 5},
@@ -740,14 +898,101 @@ func TestMyLiveQuadGridSoloAudioFocusMaximizeAndChat(t *testing.T) {
 	}
 	env.a.ml.focusedSlot = 2
 	env.a.ml.chatOpen = true
+	biliCell.wsOnline = true
+	beforeSend := len(biliCell.messages)
 	biliCell.chatDraft = "干杯 MyLive!"
 	env.tt.Frame()
 	if err := env.tt.Click("发送"); err != nil {
 		t.Fatalf("click 发送 in live chat drawer: %v", err)
 	}
 	env.settle()
+	for _, user := range []string{"我", "观众"} {
+		env.a.liveHandleDanmakuForCell(biliCell, livepkg.DanmakuMsg{Platform: livepkg.PlatformBili, User: user, Text: "干杯 MyLive!"})
+	}
+	if len(biliCell.messages) != beforeSend+2 || biliCell.chatDraft != "" {
+		t.Fatalf("push after receipt: %v", biliCell.messages[beforeSend:])
+	}
 	if len(env.backend.sentDanmaku) != 1 || env.backend.sentDanmaku[0] != "6:干杯 MyLive!" {
 		t.Fatalf("sentDanmaku = %v, want [6:干杯 MyLive!]", env.backend.sentDanmaku)
+	}
+}
+
+func TestMyLiveDouyinChatSendsAndDropsItsPushEcho(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	env.a.switchMode(modeLive)
+	env.a.liveOpenRoomInSlot(0, livepkg.PlatformDouyin, "656", "", "", "", "")
+	env.settle()
+	cell := env.a.ml.cells[0]
+	env.a.ml.chatOpen = true
+	env.tt.Frame()
+	if !env.tt.HasText("登录抖音账号后可直接发送弹幕") || !env.tt.HasText("去登录") {
+		t.Fatalf("signed-out Douyin chat hint missing: %v", env.tt.Texts())
+	}
+
+	env.backend.mu.Lock()
+	env.backend.canSend[livepkg.PlatformDouyin] = true
+	env.backend.mu.Unlock()
+	cell.chatDraft = "主播晚上好"
+	env.tt.Frame()
+	if err := env.tt.Click("发送"); err != nil {
+		t.Fatalf("click 发送: %v", err)
+	}
+	env.settle()
+	if len(env.backend.sentDanmaku) != 1 || env.backend.sentDanmaku[0] != "656:主播晚上好" || cell.chatDraft != "" {
+		t.Fatalf("sent=%v draft=%q", env.backend.sentDanmaku, cell.chatDraft)
+	}
+	n := len(cell.messages)
+	if n == 0 || cell.messages[n-1].User != "我的抖音" || cell.messages[n-1].Text != "主播晚上好" {
+		t.Fatalf("sent message not shown: %+v", cell.messages)
+	}
+
+	// The room's push repeats the sent message under the receipt's ID.
+	env.a.liveHandleDanmakuForCell(cell, livepkg.DanmakuMsg{ID: "701", Platform: livepkg.PlatformDouyin, User: "我的抖音", Text: "主播晚上好"})
+	env.a.liveHandleDanmakuForCell(cell, livepkg.DanmakuMsg{ID: "88", Platform: livepkg.PlatformDouyin, User: "观众", Text: "主播晚上好"})
+	if len(cell.messages) != n+1 || cell.messages[n].User != "观众" {
+		t.Fatalf("push echo handling: %+v", cell.messages[n-1:])
+	}
+
+	env.a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "102", "", "", "", "")
+	env.settle()
+	env.tt.Frame()
+	if !env.tt.HasText("登录虎牙账号后可直接发送弹幕") || !env.tt.HasText("去登录") {
+		t.Fatalf("Huya chat hint: %v", env.tt.Texts())
+	}
+}
+
+func TestMyLiveReconnectAfterHealthyPlayback(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	env.a.switchMode(modeLive)
+	const platform, room = livepkg.PlatformDouyin, "656"
+	env.a.liveOpenRoomInSlot(0, platform, room, "", "", "", "")
+	env.settle()
+	cell := env.a.ml.cells[0]
+	env.advance(21 * time.Second)
+	old := env.lastPlayer()
+	old.setErr(io.ErrUnexpectedEOF)
+	env.settle()
+	if !old.isClosed() || !strings.HasSuffix(cell.activeURL, "main-2.flv") || cell.errMsg != "" {
+		t.Fatalf("expired URL: playing %q, error %q", cell.activeURL, cell.errMsg)
+	}
+
+	// Stable playback restores all three attempts. Each new plan fails to open.
+	env.advance(15 * time.Second)
+	env.a.openLiveStream = func(context.Context, string, media.StreamOptions, bool) (players, error) {
+		return players{}, errors.New("CDN unavailable")
+	}
+	env.lastPlayer().setErr(errLivePictureStalled)
+	env.settle()
+	for attempt := 1; attempt <= 3; attempt++ {
+		env.advance(2 * time.Second)
+		if got := env.backend.resolveCount(platform, room); got != 2+attempt {
+			t.Fatalf("attempt %d: got %d resolutions, want %d", attempt, got, 2+attempt)
+		}
+		env.advance(time.Second)
+	}
+	env.advance(time.Minute)
+	if got := env.backend.resolveCount(platform, room); got != 5 || cell.errMsg != "CDN unavailable" {
+		t.Fatalf("after retry limit: %d resolutions, error %q", got, cell.errMsg)
 	}
 }
 
@@ -771,6 +1016,66 @@ func TestMyLiveBiliSelectedLineAndFailover(t *testing.T) {
 	env.advance(100 * time.Millisecond)
 	if cell.activeURL != backup || cell.errMsg != "" || cell.lineShown() != "线路 3" {
 		t.Fatalf("backup line = %q (%s), error = %q", cell.activeURL, cell.lineShown(), cell.errMsg)
+	}
+}
+
+func TestMyLiveCodecRequest(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	a := env.a
+	a.switchMode(modeLive)
+	a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "666", "", "", "", "")
+	env.settle()
+	check := func(want bool) {
+		t.Helper()
+		env.backend.mu.Lock()
+		defer env.backend.mu.Unlock()
+		req := env.backend.lastRequest
+		if req.RoomID != "666" || req.SupportsHEVC != want {
+			t.Fatalf("room %q HEVC=%v, want %v", req.RoomID, req.SupportsHEVC, want)
+		}
+	}
+	check(liveSupportsHEVC())
+	a.ml.cells[0].forceFlvFallback = true
+	a.liveLoadCellStream(0, false)
+	env.settle()
+	check(false)
+}
+
+func TestMyLiveWaitingPictureKeepsCover(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	a := env.a
+	a.switchMode(modeLive)
+	l := a.ml
+	cell := l.cells[0]
+	cell.platform, cell.roomID, cell.state = livepkg.PlatformHuya, "666", livepkg.StateLive
+	// Suppress native placement in the headless renderer but keep the real readiness check.
+	cell.surface = nativeSurface{window: &mygo.Window{}, off: true}
+	cell.pl.vp = &streamPlayer{native: true, layer: &media.Layer{}}
+	cell.coverURL = "poster"
+	poster := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	for i := 0; i < len(poster.Pix); i += 4 {
+		poster.Pix[i+1], poster.Pix[i+3] = 255, 255
+	}
+	l.img.m[cell.coverURL] = &picture{bmp: ui.NewBitmap(poster)}
+	tt := ui.NewTester(func(c *ui.Context) { ui.Column(c).Fill().Children(func() { a.liveCellStage(c, l, cell, "stage") }) }, 640, 360)
+	tt.Frame()
+	tt.Frame()
+	if px := tt.Image().RGBAAt(240, 100); px.G < 200 || px.R > 30 || px.B > 30 {
+		t.Fatalf("waiting for first frame lost cover: %v", px)
+	}
+	if !tt.HasText("正在缓冲直播画面…") {
+		t.Fatal("connected stream without a first frame lost its buffering hint")
+	}
+	cell.paused = true
+	tt.Frame()
+	if tt.HasText("正在缓冲直播画面…") {
+		t.Fatal("paused stream still shows buffering")
+	}
+	cell.paused = false
+	cell.pl.vp = &fakeLiveVideoPlayer{playing: true}
+	tt.Frame()
+	if tt.HasText("正在缓冲直播画面…") || tt.Image().RGBAAt(240, 100).G > 200 {
+		t.Fatal("first frame did not clear cover and buffering hint")
 	}
 }
 
@@ -846,6 +1151,40 @@ func TestMyLiveHEVCToH264AndHLSStreamFallback(t *testing.T) {
 				firstVP.isClosed(), cell.activeURL, cell.fallbackStage, cell.title)
 		}
 	})
+}
+
+func TestMyLiveChatWhileOtherRoomMaximized(t *testing.T) {
+	env := newMyLiveTestEnv(t)
+	a, tt := env.a, env.tt
+	a.switchMode(modeLive)
+	a.liveSetAllDanmaku(false)
+	env.backend.dmFeeds["douyu:2"] = []livepkg.DanmakuMsg{{Text: "第二路互动"}}
+	a.liveOpenRoomInSlot(0, livepkg.PlatformHuya, "1", "", "", "", "")
+	a.liveOpenRoomInSlot(1, livepkg.PlatformDouyu, "2", "", "", "", "")
+	env.settle()
+	a.liveToggleMaximize(0)
+	a.liveChatFor(0)
+	env.settle()
+	cell := a.ml.cells[1]
+	if !cell.wsOnline || len(cell.messages) != 1 || len(cell.bullets) != 0 {
+		t.Fatal("opening a room with screen danmaku off should still receive chat")
+	}
+	env.advance(liveOccludeGrace + time.Second)
+	if cell.wsOnline || cell.pl.vp != nil {
+		t.Fatal("hidden, muted room did not suspend")
+	}
+	if err := tt.Click("互动切到画面 2"); err != nil {
+		t.Fatal(err)
+	}
+	env.settle()
+	if !cell.wsOnline || cell.pl.vp != nil || !tt.HasText("第二路互动") || len(cell.messages) != 2 {
+		t.Fatal("selecting a suspended room should resume only chat")
+	}
+	a.liveToggleMaximize(0)
+	env.settle()
+	if cell.pl.vp == nil || !cell.wsOnline || len(cell.messages) != 2 || len(cell.bullets) != 0 {
+		t.Fatal("restoring the grid should keep chat connected without replaying messages")
+	}
 }
 
 func TestMyLivePauseAndOcclusionBandwidthSuspend(t *testing.T) {
@@ -1499,7 +1838,7 @@ func TestMyLiveQuadScreenshot(t *testing.T) {
 	env.a.ml.soloSlot = 0
 	env.a.ml.focusedSlot = 2
 	env.a.ml.chatOpen = true
-	env.backend.canSendBili = true
+	env.backend.canSend[livepkg.PlatformBili] = true
 	env.settle()
 
 	// Feed vivid colored flying danmaku bullets across all 4 live cells.

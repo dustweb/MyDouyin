@@ -15,6 +15,7 @@ import androidx.core.content.FileProvider
 import dev.margbug.mydouyin.tv.BuildConfig
 import dev.margbug.mydouyin.tv.core.TvDownload
 import dev.margbug.mydouyin.tv.core.TvUpdate
+import dev.margbug.mydouyin.tv.core.runningAbi
 import java.io.File
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -72,9 +73,9 @@ internal fun downloadStep(update: TvUpdate, d: TvDownload): UpdateUi = when (d.s
 internal fun plainNotes(notes: String): String = notes.replace("**", "").replace("`", "").trim()
 
 /** 0.2.91 · 标准版 · arm64-v8a */
-fun appVersionLine(): String {
-    val version = BuildConfig.VERSION_NAME.replace("-mobile.", ".")
-    return listOfNotNull(version, "手机版", Build.SUPPORTED_ABIS.firstOrNull()).joinToString(" · ")
+fun appVersionLine(context: Context): String {
+    val variant = if (BuildConfig.APPLICATION_ID.endsWith(".legacy")) "API 22 兼容版" else "手机版"
+    return listOfNotNull(BuildConfig.VERSION_NAME.replace("-mobile.", "."), variant, runningAbi(context)).joinToString(" · ")
 }
 
 /** Immediate outcome of handing a downloaded APK to Android's installer. */

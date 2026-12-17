@@ -2,7 +2,9 @@ package dev.margbug.mydouyin.tv.player
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.SurfaceTexture
 import android.os.Build
+import android.view.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -17,15 +19,21 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.pressKey
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.VideoSize
+import androidx.media3.common.util.Size
+import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import dev.margbug.mydouyin.tv.BuildConfig
 import dev.margbug.mydouyin.tv.core.CoreClient
 import dev.margbug.mydouyin.tv.core.CoreEndpoint
 import dev.margbug.mydouyin.tv.core.CoreJson
+import dev.margbug.mydouyin.tv.core.DiagnosticsSnapshot
 import dev.margbug.mydouyin.tv.core.Episode
 import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
@@ -39,6 +47,11 @@ import dev.margbug.mydouyin.tv.ui.AppViewModel
 import dev.margbug.mydouyin.tv.ui.CoreUi
 import dev.margbug.mydouyin.tv.ui.LocalIsTv
 import dev.margbug.mydouyin.tv.ui.Page
+import dev.margbug.mydouyin.tv.ui.androidBugModeLabel
+import dev.margbug.mydouyin.tv.ui.androidBugVersion
+import dev.margbug.mydouyin.tv.ui.buildAndroidFeedbackIssueUrl
+import dev.margbug.mydouyin.tv.ui.diagnosticsRemoteUrl
+import dev.margbug.mydouyin.tv.ui.lowerResolutionQuality
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -73,6 +86,9 @@ class PlaybackStabilityAndDiagnosticsTest {
     private val server = MockWebServer()
     private val plays = CopyOnWriteArrayList<String>()
     private val closed = CopyOnWriteArrayList<String>()
+    private val requestedQualities = CopyOnWriteArrayList<String>()
+    private val uploadedDiagnostics = CopyOnWriteArrayList<DiagnosticsSnapshot>()
+    private var mockRemoteWebUrl: String = ""
     private val releaseB = CountDownLatch(1)
     private val receivedB = CountDownLatch(1)
     private lateinit var vm: AppViewModel
@@ -85,11 +101,29 @@ class PlaybackStabilityAndDiagnosticsTest {
                     closed += path.substringAfterLast('/')
                     return MockResponse().setBody("{}")
                 }
+                if (path == "/api/v1/health") {
+                    return MockResponse().setBody("""{"ok":true,"remoteWebUrl":"$mockRemoteWebUrl"}""")
+                }
+                if (path == "/api/v1/diagnostics/snapshot" && request.method == "POST") {
+                    uploadedDiagnostics += CoreJson.decodeFromString<DiagnosticsSnapshot>(request.body.readUtf8())
+                    return MockResponse().setBody("""{"ok":true}""")
+                }
                 if (path != "/api/v1/play") return MockResponse().setResponseCode(404)
                 val req = CoreJson.decodeFromString<PlayRequest>(request.body.readUtf8())
                 plays += req.id
+                requestedQualities += req.quality
                 if (req.id == "B") releaseB.await(5, TimeUnit.SECONDS)
-                val session = PlaySession("sid-${req.id}", req.source, req.id, streamUrl = server.url("/video").toString())
+                // Douyin plays its unnamed 智能 pick unless a definition is asked for.
+                val douyinLadder = req.source == Mode.DOUYIN && req.id.startsWith("dy-")
+                val active = req.quality.ifEmpty { if (douyinLadder) "智能" else "80" }
+                val qualities = when {
+                    req.source == Mode.BILI ->
+                        listOf("80" to "高清 1080P", "64" to "高清 720P", "32" to "清晰 480P").map { (id, label) -> QualityOption(id, label, id == active) }
+                    douyinLadder -> listOf("智能", "1080P", "720P", "540P").map { QualityOption(it, it, it == active) }
+                    else -> emptyList()
+                }
+                val sid = if (req.source == Mode.BILI || douyinLadder) "sid-${req.id}-$active" else "sid-${req.id}"
+                val session = PlaySession(sid, req.source, req.id, streamUrl = server.url("/video").toString(), qualities = qualities)
                 return MockResponse().setBody(CoreJson.encodeToString(session))
             }
         }
@@ -211,6 +245,161 @@ class PlaybackStabilityAndDiagnosticsTest {
         assertTrue(report.contains("codec_recovery ERROR_CODE_DECODING_FAILED @31234ms"))
     }
 
+    @Test fun decoderFailureAfterRebuildStepsDownAndKeepsTheQualityForTheSource() {
+        vm.play(PlayRequest(Mode.BILI, "BV1"), live = false)
+        waitFor { vm.playback.session?.sessionId == "sid-BV1-80" }
+        val pb = vm.playback
+        val failure = PlaybackException("decoder", null, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED)
+        pb.handlePlayerError(failure)
+        ShadowLooper.idleMainLooper()
+        pb.handlePlayerError(failure)
+        waitFor { pb.session?.sessionId == "sid-BV1-64" }
+        assertNull(pb.error)
+        assertEquals("当前画质无法解码，已切换至高清 720P", vm.toast?.message)
+        val report = pb.diagnostics.report(RuntimeEnvironment.getApplication())
+        assertTrue("quality_fallback ERROR_CODE_DECODER_INIT_FAILED" in report)
+        vm.play(PlayRequest(Mode.BILI, "BV2"), live = false)
+        waitFor { pb.session?.id == "BV2" }
+        vm.play(PlayRequest(Mode.DOUYIN, "dy"), live = false)
+        waitFor { pb.session?.id == "dy" }
+        assertEquals(listOf("", "64", "64", ""), requestedQualities.toList())
+    }
+
+    @Test fun stepDownPicksTheFinestLowerResolutionInAnySourceOrder() {
+        fun q(vararg labels: String, active: String) = labels.map { QualityOption(it, it, it == active) }
+        val bili = q("超清 4K", "高清 1080P60", "高清 1080P", "高清 720P", "清晰 480P", active = "高清 1080P")
+        assertEquals("高清 720P", lowerResolutionQuality(bili)?.id)
+        assertEquals("高清 1080P60", lowerResolutionQuality(q("超清 4K", "高清 1080P60", active = "超清 4K"))?.id)
+        assertEquals("normal_720_0", lowerResolutionQuality(q("智能", "normal_540_0", "normal_720_0", "adapt_1080_1", active = "adapt_1080_1"))?.id)
+        assertNull(lowerResolutionQuality(q("智能", "normal_540_0", active = "智能")))
+        assertNull(lowerResolutionQuality(q("高清 720P", "清晰 480P", active = "清晰 480P")))
+        // Douyin's 智能 pick names no lines: the stream that failed tells them (#930).
+        val douyin = q("智能", "1080P", "720P", "540P", active = "智能")
+        assertEquals("720P", lowerResolutionQuality(douyin, playingLines = 1080)?.id)
+        assertEquals("540P", lowerResolutionQuality(douyin, playingLines = 720)?.id)
+        assertEquals("720P", lowerResolutionQuality(q("智能", "1080P", "720P", active = "1080P"), playingLines = 2160)?.id)
+    }
+
+    @Test fun douyinFeedBeyondEveryDecoderStepsDownAtOnceAndLaterCardsKeepTheQuality() {
+        val cards = listOf("dy-1", "dy-2").map { MediaCard(Mode.DOUYIN, it) }
+        vm.openCard(cards.first(), cards)
+        waitFor { vm.playback.session?.sessionId == "sid-dy-1-智能" }
+        val pb = vm.playback
+        val player = checkNotNull(pb.player)
+        // M8 tablet (MTK, API 24): no AVC decoder declares High@5.2 (#930).
+        val format = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).setCodecs("avc1.640032")
+            .setWidth(1922).setHeight(1080).build()
+        val failure = ExoPlaybackException.createForRenderer(
+            IllegalStateException("configure 0x80001001"), "MediaCodecVideoRenderer", 0, format,
+            C.FORMAT_EXCEEDS_CAPABILITIES, false, PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        )
+        pb.handlePlayerError(failure)
+        waitFor { pb.session?.sessionId == "sid-dy-1-720P" }
+        assertSame(player, pb.player)
+        assertNull(pb.error)
+        assertEquals("当前画质无法解码，已切换至720P", vm.toast?.message)
+        val report = pb.diagnostics.report(RuntimeEnvironment.getApplication())
+        assertTrue("quality_fallback ERROR_CODE_DECODER_INIT_FAILED" in report)
+        assertFalse("codec_recovery" in report)
+        vm.onKey(KeyInput(RemoteKey.DOWN))
+        waitFor { pb.session?.id == "dy-2" }
+        assertEquals("sid-dy-2-720P", pb.session?.sessionId)
+    }
+
+    @Test fun rebuildTakesTheSurfaceOffTheOldPlayerBeforeReleasingIt() {
+        openVod()
+        val pb = vm.playback
+        val original = checkNotNull(pb.player)
+        original.setVideoSurface(Surface(SurfaceTexture(0)))
+        assertEquals(Size.UNKNOWN, original.surfaceSize)
+        pb.handlePlayerError(PlaybackException("decoder", null, PlaybackException.ERROR_CODE_DECODING_FAILED))
+        ShadowLooper.idleMainLooper()
+        assertNotSame(original, pb.player)
+        assertEquals(Size.ZERO, original.surfaceSize)
+    }
+
+    @Test fun playOnAFailedStreamRebuildsAndPlaysFromWhereItStopped() {
+        openVod()
+        val pb = vm.playback
+        val failure = PlaybackException("decoder", null, PlaybackException.ERROR_CODE_DECODING_FAILED)
+        pb.handlePlayerError(failure)
+        ShadowLooper.idleMainLooper()
+        val failed = checkNotNull(pb.player)
+        failed.seekTo(45_000L)
+        failed.pause()
+        pb.handlePlayerError(failure)
+        assertTrue(pb.error != null)
+        pb.togglePlayPause()
+        ShadowLooper.idleMainLooper()
+        val retried = checkNotNull(pb.player)
+        assertNotSame(failed, retried)
+        assertNull(pb.error)
+        assertTrue(retried.playWhenReady)
+        assertEquals(45_000L, retried.currentPosition)
+        assertTrue("manual_retry @45000ms" in pb.diagnostics.report(RuntimeEnvironment.getApplication()))
+        // A next episode that failed to resolve is not replayed from the stopped player.
+        pb.prepareSwitch()
+        pb.failSwitch("播放失败：没有可用的视频流")
+        pb.togglePlayPause()
+        ShadowLooper.idleMainLooper()
+        assertSame(retried, pb.player)
+        assertEquals("播放失败：没有可用的视频流", pb.error)
+    }
+
+    @Test fun bufferingStallNeedsDataAheadWhilePlayingForEightSeconds() {
+        val network = VodStallTracker()
+        repeat(30) { assertFalse(network.observe(it * 1000L, true, 4_000L)) }
+        val decoder = VodStallTracker()
+        repeat(8) { assertFalse(decoder.observe(it * 1000L, true, 33_576L)) }
+        assertFalse(decoder.observe(8_000L, false, 33_576L))
+        repeat(8) { assertFalse(decoder.observe(9_000L + it * 1000L, true, 33_576L)) }
+        assertTrue(decoder.observe(17_000L, true, 33_576L))
+    }
+
+    @Test fun decoderNamesSurviveTheNextItemAndResetWithANewPlayer() {
+        openVod()
+        val pb = vm.playback
+        val event = AnalyticsListener.EventTime(0, Timeline.EMPTY, 0, null, 0, Timeline.EMPTY, 0, null, 0, 0)
+        pb.diagnostics.onVideoDecoderInitialized(event, "OMX.hisi.video.decoder.hevc", 0, 0)
+        val next = checkNotNull(pb.session).copy(sessionId = "next-episode", id = "item-43")
+        pb.prepareSwitch()
+        pb.open(next, PlayRequest(next.source, next.id))
+        ShadowLooper.idleMainLooper()
+        fun report() = pb.diagnostics.report(RuntimeEnvironment.getApplication())
+        assertTrue("item-43" in report() && "OMX.hisi.video.decoder.hevc" in report())
+        pb.suspend()
+        pb.resume()
+        assertFalse("OMX.hisi.video.decoder.hevc" in report())
+    }
+
+    @Test fun playerErrorsKeepTheCodeAndReportNestedCausesOnOneLine() {
+        val pb = vm.playback
+        val code = PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
+        val prefix = "ERROR_CODE_FAILED_RUNTIME_CHECK (1004)"
+        pb.handlePlayerError(PlaybackException("runtime", null, code))
+        val cause = IllegalStateException("audio\r\n  sink", IllegalArgumentException("src == this"))
+        pb.handlePlayerError(PlaybackException("runtime", cause, code))
+        val records = pb.diagnostics.report(RuntimeEnvironment.getApplication()).lines().takeLast(2)
+        assertEquals(listOf(prefix, "$prefix: IllegalStateException: audio sink <- IllegalArgumentException: src == this"),
+            records.map { it.substringAfter("  ") })
+    }
+
+    @Test fun causeSummaryStopsAtCyclesAndThreeLevelsAndRedactsLongMessages() {
+        val a = IllegalStateException("https://example.org/video Cookie: hidden")
+        val b = IllegalArgumentException()
+        a.initCause(b)
+        b.initCause(a)
+        val pb = vm.playback
+        val code = PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK
+        pb.handlePlayerError(PlaybackException(null, a, code))
+        val deep = RuntimeException("x".repeat(500), RuntimeException("second", RuntimeException("third", RuntimeException("fourth"))))
+        pb.handlePlayerError(PlaybackException(null, deep, code))
+        val (cycle, chain) = pb.diagnostics.report(RuntimeEnvironment.getApplication()).lines().takeLast(2)
+        assertTrue(cycle.endsWith("(1004): IllegalStateException: [链接已隐藏] [已隐藏] <- IllegalArgumentException"))
+        assertTrue(chain.length < 400)
+        assertTrue(chain.endsWith(" <- RuntimeException: second <- RuntimeException: third"))
+    }
+
     @Test fun freezeNeedsContinuousPlaybackWithNoRenderedFrames() {
         val tracker = VodFreezeTracker()
         repeat(12) { assertFalse(tracker.observe(it * 1000L, it * 1000L, it)) }
@@ -241,7 +430,9 @@ class PlaybackStabilityAndDiagnosticsTest {
 
     private fun openDiagnosticsRow() {
         // Scrolling the lazy list removes the header used to identify it.
-        val list = compose.onNode(hasScrollToNodeAction() and hasAnyDescendant(hasText("启动与播放")))
+        val list = compose.onNode(
+            hasScrollToNodeAction() and (hasAnyDescendant(hasText("启动与播放")) or hasAnyDescendant(hasText("外观与体验"))),
+        )
         val id = list.fetchSemanticsNode().id
         compose.onNode(SemanticsMatcher("通用设置列表") { it.id == id }).performScrollToNode(hasText("诊断信息"))
         compose.onNodeWithText("诊断信息").performClick()
@@ -257,7 +448,56 @@ class PlaybackStabilityAndDiagnosticsTest {
         compose.onNodeWithText("item-42", substring = true).assertExists()
         compose.onNodeWithText("复制诊断信息").performClick()
         assertEquals("已复制诊断信息", ShadowToast.getTextOfLatestToast())
+        compose.onNodeWithText("一键反馈").assertExists()
         compose.onNodeWithText("关闭").performClick()
+    }
+
+    @Test fun tvDiagnosticsUploadsSnapshotAndShowsLanQrExport() {
+        mockRemoteWebUrl = "http://192.168.1.42:43210/remote?k=secret-key"
+        vm.playback.diagnostics.record("codec_error_test")
+        compose.setContent { CompositionLocalProvider(LocalIsTv provides true) { AppRoot(vm) } }
+        compose.onNodeWithText("设置").performClick()
+        openDiagnosticsRow()
+        waitFor { uploadedDiagnostics.isNotEmpty() && vm.remoteWebUrl == mockRemoteWebUrl }
+        compose.onNodeWithText("手机扫码导出").assertExists()
+        compose.onNodeWithText("http://192.168.1.42:43210/remote/diagnostics?k=secret-key").assertExists()
+        val snap = uploadedDiagnostics.last()
+        assertEquals("Android TV", snap.platform)
+        assertEquals(androidBugVersion(BuildConfig.VERSION_NAME), snap.version)
+        assertTrue("codec_error_test" in snap.report)
+        compose.onNodeWithText("关闭").performClick()
+    }
+
+    @Test fun androidDiagnosticsQrUrlAndFeedbackIssueUrlHelpers() {
+        assertEquals(
+            "http://192.168.1.20:38888/remote/diagnostics?k=abc123",
+            diagnosticsRemoteUrl("http://192.168.1.20:38888/remote?k=abc123"),
+        )
+        assertEquals("", diagnosticsRemoteUrl("http://127.0.0.1:38888/remote?k=abc123"))
+        assertEquals("", diagnosticsRemoteUrl(""))
+        assertEquals("0.3.12", androidBugVersion("0.3.12-tv-api22"))
+        assertEquals("红果短剧（MyHongguo）", androidBugModeLabel(Mode.HONGGUO))
+
+        val longReport = "MyDouyin 0.3.12-tv\nAndroid 9 SDK=28\n" +
+            "line-padding-content\n".repeat(300) +
+            "FINAL_EXO_ERROR_1004"
+        val issueUrl = buildAndroidFeedbackIssueUrl(
+            versionName = "0.3.12-tv",
+            isTv = false,
+            osDetail = "Xiaomi 14，Android 15",
+            mode = Mode.BILI,
+            report = longReport,
+        )
+        assertTrue(issueUrl.startsWith("https://github.com/margbug01/MyDouyin/issues/new?"))
+        assertTrue(issueUrl.length < 5000)
+        val parsed = android.net.Uri.parse(issueUrl)
+        assertEquals("bug.yml", parsed.getQueryParameter("template"))
+        assertEquals("0.3.12", parsed.getQueryParameter("version"))
+        assertEquals("Android（手机 / 平板）", parsed.getQueryParameter("platform"))
+        assertEquals("哔哩哔哩（MyBili）", parsed.getQueryParameter("mode"))
+        val diagParam = parsed.getQueryParameter("diagnostics").orEmpty()
+        assertTrue("MyDouyin 0.3.12-tv" in diagParam)
+        assertTrue("FINAL_EXO_ERROR_1004" in diagParam)
     }
 
     @Test fun tvSettingsOpenScrollRefreshCopyAndCloseDiagnostics() {
