@@ -17,6 +17,9 @@ import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.printToString
 import androidx.compose.ui.test.performTextInput
 import androidx.media3.common.VideoSize
 import dev.margbug.mydouyin.tv.core.AuthModeStatus
@@ -29,9 +32,7 @@ import dev.margbug.mydouyin.tv.core.CoreJson
 import dev.margbug.mydouyin.tv.core.DanmakuInfo
 import dev.margbug.mydouyin.tv.core.DanmakuItem
 import dev.margbug.mydouyin.tv.core.DanmakuMode
-import dev.margbug.mydouyin.tv.core.Detail
 import dev.margbug.mydouyin.tv.core.Episode
-import dev.margbug.mydouyin.tv.core.MediaCard
 import dev.margbug.mydouyin.tv.core.Mode
 import dev.margbug.mydouyin.tv.core.PlayActions
 import dev.margbug.mydouyin.tv.core.PlayRequest
@@ -53,8 +54,6 @@ import dev.margbug.mydouyin.tv.ui.phone.phoneLongTabs
 import dev.margbug.mydouyin.tv.ui.phone.stageSwipeFor
 import dev.margbug.mydouyin.tv.ui.theme.MyDouyinTvTheme
 import androidx.compose.ui.unit.dp
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -99,7 +98,11 @@ class PhoneLongPlayerTest {
                         val mode = path.removePrefix("/api/v1/modes/").substringBefore('/')
                         MockResponse().setBody(CoreJson.encodeToString(CommentPage(listOf(Comment("c-$mode", author = "观众", text = "评论-$mode")))))
                     }
-                    path.endsWith("/detail") -> MockResponse().setBody(CoreJson.encodeToString(detailFor(path.removePrefix("/api/v1/modes/").substringBefore('/'))))
+                    path.endsWith("/detail") -> {
+                        val site = url.pathSegments.dropLast(1).last()
+                        detailsRequested += site + ":" + url.queryParameter("id")
+                        MockResponse().setHeader("Content-Type", "application/json").setBody(detailFor(site))
+                    }
                     else -> MockResponse().setResponseCode(404)
                 }
             }
@@ -124,21 +127,27 @@ class PhoneLongPlayerTest {
         server.shutdown()
     }
 
-    private fun detailFor(mode: String): Detail = when (mode) {
-        "bili" -> Detail(
-            card = MediaCard(
-                Mode.BILI, "BV1", title = "B站长视频",
-                extra = buildJsonObject {
-                    put("viewCount", JsonPrimitive("12.3万"))
-                    put("coinCount", JsonPrimitive(321))
-                    put("authorFans", JsonPrimitive("8万粉丝"))
-                },
-            ),
-            tags = listOf("科技"),
-            related = listOf(MediaCard(Mode.BILI, "BVrel", title = "相关视频甲", author = "UP乙")),
-        )
-        "renren" -> Detail(card = MediaCard(Mode.RENREN, "rr1", title = "美剧"), year = "2024", actors = listOf("主演甲"))
-        else -> Detail()
+    private val detailsRequested = java.util.concurrent.CopyOnWriteArrayList<String>()
+
+    // Model the Go response directly, independently of the Android serializer.
+    private fun detailFor(mode: String) = when (mode) {
+        "bili" -> """
+            {"card":{"source":"bili","id":"BV1","title":"B站长视频",
+              "extra":{"viewCount":"12.3万","coinCount":321,"authorFans":"8万粉丝"}},
+             "tags":["科技"],"related":[{"source":"bili","id":"BVrel","title":"相关视频甲","author":"UP乙"}]}
+        """.trimIndent()
+        "renren" -> """{"card":{"source":"renren","id":"rr1","title":"美剧"},"year":"2024","actors":["主演甲"]}"""
+        else -> "{}"
+    }
+
+    private fun awaitOverviewText(label: String) {
+        try {
+            waitFor { compose.onAllNodes(hasText(label), useUnmergedTree = true).fetchSemanticsNodes().isNotEmpty() }
+        } catch (failure: Throwable) {
+            throw AssertionError("Waiting for $label, requests=$detailsRequested " +
+                compose.onRoot(useUnmergedTree = true).printToString(), failure)
+        }
+        compose.onNodeWithText(label, useUnmergedTree = true).assertExists()
     }
 
     private fun waitFor(condition: () -> Boolean) = compose.waitUntil(15_000) {
@@ -254,18 +263,23 @@ class PhoneLongPlayerTest {
     fun overviewFollowsTheSite() {
         open(session(Mode.BILI, "BV1", actions = PlayActions(canFollow = true, canLike = true)))
         render()
-        waitFor { compose.onAllNodes(hasText("321")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(OVERVIEW_TAG).performScrollToIndex(0)
+        awaitOverviewText("321")
+        assertTrue("bili:BV1" in detailsRequested)
         listOf("+ 关注", "8万粉丝", "三连", "点赞").forEach { compose.onNodeWithText(it, substring = true).assertExists() }
         compose.onNodeWithTag(OVERVIEW_TAG).performScrollToNode(hasText("相关视频甲"))
 
         compose.runOnIdle { open(session(Mode.YOUTUBE, "yt1", actions = PlayActions(canFollow = true))) }
-        waitFor { compose.onAllNodes(hasText("订阅")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(OVERVIEW_TAG).performScrollToIndex(0)
+        awaitOverviewText("订阅")
         listOf("订阅", "双语字幕", "画质").forEach { compose.onNodeWithText(it).assertExists() }
 
         compose.runOnIdle {
             open(session(Mode.RENREN, "rr1", Episode(0), Episode(1), Episode(2), actions = PlayActions(canCollect = true)), VideoSize(1920, 1080))
         }
-        waitFor { compose.onAllNodes(hasText("主演：主演甲")).fetchSemanticsNodes().isNotEmpty() }
+        compose.onNodeWithTag(OVERVIEW_TAG).performScrollToIndex(0)
+        awaitOverviewText("主演：主演甲")
+        assertTrue("renren:rr1" in detailsRequested)
         listOf("+ 追剧", "选集 (3)", "全部 ›").forEach { compose.onNodeWithText(it).assertExists() }
         compose.onNodeWithText("全部 ›").performClick()
         compose.onNodeWithText("共 3 集").assertExists()
